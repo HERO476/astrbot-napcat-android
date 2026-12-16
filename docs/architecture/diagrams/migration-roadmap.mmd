@@ -1,0 +1,60 @@
+flowchart LR
+    P0["Phase 0<br/>PoC 与决策<br/>~5–10 人日"]
+    P1["Phase 1<br/>骨架 + 运行时内核<br/>~15–25 人日"]
+    P2["Phase 2<br/>NapCat + QQ 扫码接管<br/>~15–25 人日"]
+    P3["Phase 3<br/>完整 UI / 预置 / 迁移<br/>~20–30 人日"]
+    P4["Phase 4<br/>加固与发布<br/>~10–20 人日"]
+
+    P0 --> P1 --> P2 --> P3 --> P4
+
+    subgraph P0D["Phase 0 交付"]
+        D01["新包名并存 PoC"]
+        D02["新签名 + 覆盖链"]
+        D03["PRoot / 16KB / Android 12-15"]
+        D04["后台存活 30min"]
+        D05["旧导出包可读性"]
+        D06["许可证口径"]
+    end
+
+    subgraph P1D["Phase 1 交付"]
+        D11["多模块 Gradle + 依赖规则"]
+        D12["RuntimeFacade / 状态机 / 监督"]
+        D13["端口 / 健康 / 日志脱敏"]
+        D14["Desktop + AstrBot 启动"]
+        D15["状态机与策略单测"]
+    end
+
+    subgraph P2D["Phase 2 交付"]
+        D21["NapCatAdapter 注入/还原"]
+        D22["OneBot 3001/6199 + AstrBot 平台"]
+        D23["QQ deb 校验/多源/手动兜底"]
+        D24["桌面二维码 + 扫码闭环"]
+        D25["自动好友插件与开关"]
+    end
+
+    subgraph P3D["Phase 3 交付"]
+        D31["全部 feature 页面 + core-design"]
+        D32["provider 预置 + 台账 + 读回"]
+        D33["模板补丁 + applied-unverified"]
+        D34["人设插件 + 默认可爱"]
+        D35["旧版导出包导入（可选）"]
+        D36["诊断/日志/存储页"]
+    end
+
+    subgraph P4D["Phase 4 交付"]
+        D41["安全收敛复核"]
+        D42["三阶段内存基线"]
+        D43["最小更新/版本检查"]
+        D44["长稳 7 天 + 发布清单"]
+    end
+
+    P0D -.-> P0
+    P1D -.-> P1
+    P2D -.-> P2
+    P3D -.-> P3
+    P4D -.-> P4
+
+    M1["验收矩阵 A01-A05"] -.-> P1
+    M2["验收矩阵 A06-A09"] -.-> P2
+    M3["验收矩阵 A10-A13"] -.-> P3
+    M4["验收矩阵 A14-A16"] -.-> P4

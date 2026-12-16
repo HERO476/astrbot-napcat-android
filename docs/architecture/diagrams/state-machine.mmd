@@ -1,0 +1,35 @@
+stateDiagram-v2
+    [*] --> Stopped : 初始 / 用户停止
+
+    Stopped --> Starting : StartRequested (端口检查通过)
+    Starting --> Running : HealthOk (<= 启动超时)
+    Starting --> Crashed : ProcessExited(code != 0)
+    Starting --> Stopped : StopRequested / 取消 (8s 内退出)
+    Starting --> Degraded : 启动超时但进程存活
+
+    Running --> Degraded : HealthFail x3 (连续探测失败)
+    Running --> Stopping : StopRequested
+    Running --> Crashed : ProcessExited (非预期)
+    Running --> Running : 周期探测 HealthOk
+
+    Degraded --> Running : HealthOk x3 (连续成功)
+    Degraded --> Stopping : StopRequested
+    Degraded --> Crashed : ProcessExited
+
+    Stopping --> Stopped : 进程退出 / SIGTERM 成功
+    Stopping --> Stopped : 8s 超时 -> SIGKILL -> 回收
+
+    Crashed --> Starting : BackoffElapsed (2s/5s/15s/60s, <=4 次)
+    Crashed --> Stopped : StopRequested / 超过 4 次需手动重试
+    Crashed --> [*] : 应用退出
+
+    note right of Starting
+        启动超时: ASTRBOT 300s / NAPCAT 180s / DESKTOP 60s
+        健康探测: TCP 3s, HTTP/WS 15s, 单项 2s 超时
+        StopService 可取消同服务的启动/安装操作
+    end note
+
+    note right of Stopping
+        停止: SIGTERM 进程组 -> 等 8s -> SIGKILL
+        不按端口杀未知进程
+    end note
