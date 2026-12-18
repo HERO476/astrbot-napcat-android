@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 伴星图标：珊瑚底色（与 README 色板一致） -->
+    <color name="ic_launcher_background">#E35D42</color>
+</resources>

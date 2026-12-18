@@ -1,0 +1,164 @@
+{
+  "schema": "astrbot.provider.preset/1",
+  "astrbot_version": "4.29.3",
+  "snapshot_date": "2026-12-15",
+  "notes": [
+    "provider_sources 与 provider 的结构对齐 AstrBot 4.29.3 的 data/cmd_config.json，可直接合并。",
+    "provider 通过 provider_source_id 引用 source，api_base / key / timeout / proxy 放在 source 上，model 放在 provider 上。",
+    "全部预置 enable=false：用户填好 key 再启用，避免空 key 在启动时刷错误日志。",
+    "key 是字符串数组，填一个或多个；anthropic 类型走 x-api-key，openai 类型走 Authorization: Bearer。",
+    "model ID 取自两家官方公开 /models 接口（2026-12-15 抓取），升级前应重新核对。"
+  ],
+  "provider_sources": [
+    {
+      "id": "opencode",
+      "provider": "opencode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "api_base": "https://opencode.ai/inference/openai/v1",
+      "key": [],
+      "timeout": 120,
+      "proxy": "",
+      "custom_headers": {}
+    },
+    {
+      "id": "opencode-anthropic",
+      "provider": "opencode",
+      "type": "anthropic_chat_completion",
+      "provider_type": "chat_completion",
+      "api_base": "https://opencode.ai/inference/anthropic",
+      "key": [],
+      "timeout": 120,
+      "proxy": "",
+      "custom_headers": {}
+    },
+    {
+      "id": "commandcode",
+      "provider": "commandcode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "api_base": "https://api.commandcode.ai/provider/v1",
+      "key": [],
+      "timeout": 120,
+      "proxy": "",
+      "custom_headers": {}
+    },
+    {
+      "id": "commandcode-anthropic",
+      "provider": "commandcode",
+      "type": "anthropic_chat_completion",
+      "provider_type": "chat_completion",
+      "api_base": "https://api.commandcode.ai/provider/v1",
+      "key": [],
+      "timeout": 120,
+      "proxy": "",
+      "custom_headers": {}
+    }
+  ],
+  "provider": [
+    {
+      "id": "opencode-deepseek-v4.1-flash",
+      "provider_source_id": "opencode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "deepseek-v4.1-flash",
+      "enable": false
+    },
+    {
+      "id": "opencode-glm-5.3",
+      "provider_source_id": "opencode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "glm-5.3",
+      "enable": false
+    },
+    {
+      "id": "opencode-kimi-k3",
+      "provider_source_id": "opencode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "kimi-k3",
+      "enable": false
+    },
+    {
+      "id": "opencode-minimax-m3",
+      "provider_source_id": "opencode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "minimax-m3",
+      "enable": false
+    },
+    {
+      "id": "opencode-qwen3.8-max",
+      "provider_source_id": "opencode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "qwen3.8-max",
+      "enable": false
+    },
+    {
+      "id": "opencode-gpt-6.2-sol",
+      "provider_source_id": "opencode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "gpt-6.2-sol",
+      "enable": false
+    },
+    {
+      "id": "opencode-claude-sonnet-5-5",
+      "provider_source_id": "opencode-anthropic",
+      "type": "anthropic_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "claude-sonnet-5-5",
+      "enable": false
+    },
+    {
+      "id": "opencode-claude-haiku-4-5",
+      "provider_source_id": "opencode-anthropic",
+      "type": "anthropic_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "claude-haiku-4-5",
+      "enable": false
+    },
+    {
+      "id": "commandcode-deepseek-v4.1-flash",
+      "provider_source_id": "commandcode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "deepseek/deepseek-v4.1-flash",
+      "enable": false
+    },
+    {
+      "id": "commandcode-glm-5.3",
+      "provider_source_id": "commandcode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "zai-org/GLM-5.3",
+      "enable": false
+    },
+    {
+      "id": "commandcode-kimi-k3",
+      "provider_source_id": "commandcode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "moonshotai/Kimi-K3",
+      "enable": false
+    },
+    {
+      "id": "commandcode-gpt-6.1-sol",
+      "provider_source_id": "commandcode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "gpt-6.1-sol",
+      "enable": false
+    },
+    {
+      "id": "commandcode-claude-sonnet-5-5",
+      "provider_source_id": "commandcode-anthropic",
+      "type": "anthropic_chat_completion",
+      "provider_type": "chat_completion",
+      "model": "claude-sonnet-5-5",
+      "enable": false
+    }
+  ]
+}

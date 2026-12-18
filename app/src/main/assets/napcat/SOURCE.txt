@@ -1,0 +1,20 @@
+NapCat package bundled with this build
+=====================================
+
+Package:   NapCat.Shell-4.18.41-linux-arm64-rebuild.zip
+Version:   4.18.41 (linux arm64)
+Bytes:     12528893
+SHA-256:   2473cc7d933d82e672118f71ca20f6f4ec4d433b6411677fcd6ca2c9aebdcecc
+
+Upstream:  https://github.com/NapNeko/NapCatQQ
+Origin:    Official NapCat.Shell linux arm64 release for 4.18.41, unpacked and
+           repacked as this zip so the App can verify one stable digest.
+License:   LICENSE (next to this file) - "Limited Redistribution License for
+           NapCat", Copyright (c) 2024 Mlikiowa. Redistribution is limited by
+           that license; this App bundles the package unchanged, only for the
+           user's own device, together with this license text and provenance.
+
+Runtime:   The App verifies bytes and SHA-256 above before unpacking to
+           /manager/extensions/napcat/program. A package with any other digest
+           is rejected. Linux QQ itself is never bundled and is downloaded by
+           the user at runtime from Tencent's official release.

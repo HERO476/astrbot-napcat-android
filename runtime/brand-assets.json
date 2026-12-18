@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "assets": [
+    {
+      "project": "AstrBot",
+      "sourceUrl": "https://astrbot.app/assets/astrbot-logo-with-text.svg",
+      "original": "docs/images/astrbot-logo-with-text.svg",
+      "sha256": "afa7f3ec7c83f49481c553716c78b5de2c11d1e472d9354e41311a87a2370294",
+      "appResource": "app/src/main/res/drawable/logo_astrbot.xml",
+      "transformation": "First symbol group, converted to Android VectorDrawable; original paths and colors retained."
+    },
+    {
+      "project": "QQ",
+      "sourceUrl": "https://raw.githubusercontent.com/AstrBotDevs/AstrBot/v4.29.3/dashboard/src/assets/images/platform_logos/qq.png",
+      "original": "app/src/main/res/drawable-nodpi/platform_qq.png",
+      "sha256": "7a369eafa37355ce7e2163a34a1a12833a6deb46d1a2ffe3322df3fd85c73bf3",
+      "appResource": "app/src/main/res/drawable-nodpi/platform_qq.png",
+      "transformation": "Unchanged upstream color PNG; displayed at 28dp with original aspect ratio.",
+      "rights": "Tencent trademark and artwork; platform identification only."
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "status": "AstrBot core; optional desktop QQ is downloaded separately",
+  "astrbot": {
+    "version": "4.29.3",
+    "source": {
+      "url": "https://codeload.github.com/AstrBotDevs/AstrBot/tar.gz/refs/tags/v4.29.3",
+      "sha256": "b84dc012f1121072def6d47f47ac11678b73e957ade1e4e16c5a3dfe9d521fe0"
+    },
+    "dashboard": {
+      "url": "https://github.com/AstrBotDevs/AstrBot/releases/download/v4.29.3/AstrBot-v4.29.3-dashboard.zip",
+      "sha256": "a09f560c4140b930180f63a4929c885da80e24fb9bbda56619727bd25e985a11"
+    }
+  }
+}

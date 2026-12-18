@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="desktop_name">Ubuntu desktop</string>
+    <string name="desktop_arm64">The desktop extension currently requires ARM64.</string>
+    <string name="desktop_space">Preparing the built-in desktop and tools requires at least 1 GiB of free storage.</string>
+    <string name="desktop_install_failed">Built-in desktop preparation did not complete. Check logs and free storage, then retry.</string>
+    <string name="desktop_access_failed">Unable to prepare desktop credentials. Check free storage and retry.</string>
+    <string name="desktop_install_first">Initialize the environment first, or repair the built-in desktop in Linux QQ settings.</string>
+    <string name="desktop_qq_space">Downloading and extracting QQ requires at least 1 GiB of free storage.</string>
+    <string name="desktop_qq_downloading">Downloading original Linux ARM64 QQ from Tencent…</string>
+    <string name="desktop_qq_mirror_lookup">The pinned URL is gone; resolving the current arm64 package from Tencent\'s release page…</string>
+    <string name="desktop_download_failed">Download failed. Check your connection and retry.</string>
+    <string name="desktop_integrity_failed">QQ package size or SHA-256 verification failed. Installation cancelled.</string>
+    <string name="desktop_qq_unpacking">Extracting original QQ and checking dependencies…</string>
+    <string name="desktop_qq_failed">QQ installation did not complete. Check desktop logs and retry.</string>
+    <string name="desktop_unavailable">Desktop is not ready. Refresh later or check desktop logs.</string>
+    <string name="desktop_exited">Desktop exited. Check logs before restarting.</string>
+    <string name="desktop_exited_code">The desktop exited (%1$d). Remaining owned processes were cleaned up; you can start it again. For repeated exits, check Android background limits and desktop logs.</string>
+    <string name="desktop_process_recovery_failed">Remaining desktop or QQ processes could not be cleaned up. Check the desktop logs and retry.</string>
+    <string name="desktop_qq_install_first">Install the independent original Linux QQ first.</string>
+    <string name="desktop_qq_exited">Original QQ exited. Check logs or start it again.</string>
+    <string name="desktop_operation_failed">Desktop operation failed. Check logs, connection and free storage.</string>
+    <string name="desktop_resume_failed">%1$s could not restart after desktop installation. Start it manually and check logs.</string>
+    <string name="desktop_stop">Stop desktop</string>
+    <string name="desktop_start">Start desktop</string>
+    <string name="desktop_open">Open desktop</string>
+    <string name="desktop_qq_name">Independent original Linux QQ</string>
+    <string name="desktop_qq_update">Update original QQ</string>
+
+    <string name="desktop_qq_isolation">Linux QQ runs as a standalone desktop app with separate program and login data. It can run alongside AstrBot.</string>
+    <string name="desktop_password">Desktop password</string>
+    <string name="desktop_reveal">Show password</string>
+    <string name="desktop_hide">Hide password</string>
+    <string name="desktop_copy_password">Copy password</string>
+    <string name="desktop_copy_environment">Copy graphical terminal environment</string>
+    <string name="desktop_qq_install_notice">Download about 198 MiB from Tencent, then verify and extract the original package. Installed size is about 640 MiB. Continue?</string>
+    <string name="desktop_qq_update_notice">Download about 198 MiB from Tencent, verify it and check dependencies before replacing QQ. Independent QQ stops before the update; login data is preserved. Installation failure restores the previous program. Update?</string>
+    <string name="desktop_qq_start_notice">Start Linux QQ and open its desktop. Existing login data is retained.</string>
+    <string name="desktop_qq_sources_failed">QQ download failed: tried %1$d official Tencent hosts; last error: %2$s. Use \"Pick a local QQ deb\" on the NapCat page, or drop the deb at qq-local.deb in the desktop workspace and retry.</string>
+    <string name="desktop_qq_bundled">Installing the Linux QQ build shipped with the app…</string>
+    <string name="desktop_qq_local">Installing a Linux QQ package already on this device…</string>
+    <string name="desktop_qq_deb_rejected">Package verification failed: %1$s. Use an unmodified official Tencent arm64 linuxqq_*.deb (verified: 3.2.34-53644 / 3.2.36-55539 / 3.2.32-51802).</string>
+    <string name="desktop_qq_deb_invalid">The selected file is not a valid Linux QQ arm64 deb (a 100–600 MiB Debian package is required).</string>
+    <string name="desktop_qq_deb_staging">Verifying the local QQ deb…</string>
+</resources>

@@ -1,0 +1,8 @@
+{
+  "auto_approve_friend": {
+    "type": "bool",
+    "description": "自动同意好友请求",
+    "default": true,
+    "hint": "开启后，收到 QQ 好友申请会自动同意。关闭后不注册任何处理函数。"
+  }
+}

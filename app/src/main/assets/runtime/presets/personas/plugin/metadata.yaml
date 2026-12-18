@@ -1,0 +1,7 @@
+name: astrbot_plugin_preset_personas
+display_name: 预置人设（8 款中文人格）
+desc: 首次启动预置 8 个中文人格并默认使用「可爱」；只补齐缺失项，不覆盖用户修改，删除后不会复活。
+short_desc: 预置 8 款中文人格
+version: 1.0.0
+author: HERO476 Bot 功能组
+repo: https://github.com/HERO476/astrbot-napcat-android

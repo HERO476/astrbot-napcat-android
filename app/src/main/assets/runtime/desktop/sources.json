@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "ubuntuVersion": "24.04",
+  "architecture": "arm64",
+  "packages": ["xvfb", "xauth", "fluxbox", "feh", "x11vnc", "novnc", "websockify", "dbus-x11", "fonts-wqy-zenhei", "tmux", "x11-utils", "build-essential", "python3", "curl", "ca-certificates"],
+  "qq": {
+    "version": "3.2.32-51802",
+    "url": "https://github.com/Rodert/qq-versions/releases/download/qq-packages-20260730-8b1562d3/QQ_3.2.32_260730_arm64_01.deb",
+    "bytes": 204707692,
+    "sha256": "ecc02e27b0ae55aba721f0671d44a919c26643456674a1857a2d0cde806e0d7e",
+    "sources": [
+      {
+        "note": "Official Tencent arm64 package used as backup; digest and size verified from the upstream Flathub extra-data manifest.",
+        "version": "3.2.36-55723",
+        "url": "https://qqdl.gtimg.cn/qqfile/QQNT/9.9.38/beta/1f13231a/linuxqq_3.2.36-55723_arm64.deb",
+        "bytes": 210318640,
+        "sha256": "d523b00a52fb8cc81cf40700943fa51dd57b925c2210fda80de5ebdfa364d167"
+      }
+    ]
+  }
+}

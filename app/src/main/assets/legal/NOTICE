@@ -1,0 +1,29 @@
+伴星 (AstrBot Mobile)
+Package: io.github.hero476.astrbot
+Copyright (c) 2026 HERO476 / 伴星 contributors
+
+This Android manager is a rewrite based on the MIT-licensed AstrBot for Android
+project (Copyright (c) 2026 HERO476, https://github.com/HERO476/astrbot-napcat-android).
+The MIT License in LICENSE applies to this manager's original code and documentation only.
+Third-party components retain their own authorship, licenses and trademarks; the MIT
+License does not relicense them or grant redistribution permission beyond their terms.
+
+Third-party components and assets used by this repository/APK:
+
+| Component | Version / source | License / note |
+| --- | --- | --- |
+| AstrBot | 4.29.3, https://github.com/AstrBotDevs/AstrBot | AGPL-3.0; upstream source and license must accompany distribution (single-APK payload, Phase 1+) |
+| NapCat | 4.18.41 arm64 package | Distributed under its upstream license; see bundled NapCat LICENSE/SOURCE (single-APK payload, Phase 1+) |
+| PRoot native binaries (libproot.so, libproot-loader.so, libprocess-runner.so) | Termux proot 5.1.107.101 | GPL-2.0-or-later |
+| libandroid-shmem.so | Termux libandroid-shmem 0.7 | BSD-3-Clause |
+| libtalloc.so | Samba talloc 2.5.0 | LGPL-3.0-or-later |
+| Minimal rootfs (dash, coreutils subset, glibc, libselinux, libpcre2) | Ubuntu 24.04.3 packages | Each component's respective license (GPL/LGPL/BSD etc.); see package copyright files in a full release |
+| Linux QQ deb | Downloaded separately at first-run preparation | Proprietary Tencent software; NOT bundled in the APK; not distributed by this project (pending legal review) |
+| Gradle wrapper | 8.11.1 | Apache-2.0 (build tool, not part of runtime) |
+
+Phase 0.1 notes:
+- The APK currently contains the listed PRoot/shmem/talloc binaries and the minimal
+  Ubuntu rootfs tar; AstrBot/NapCat single-APK payload and QQ download flow are Phase 1 deliverables.
+- The temporary Phase 0 debug keystore is NOT part of source distribution or release signing.
+- Linux QQ is not included in the APK. NapCat retains its own license and trademarks;
+  AstrBot, Linux QQ, Ubuntu and PRoot retain their own authorship and license terms.

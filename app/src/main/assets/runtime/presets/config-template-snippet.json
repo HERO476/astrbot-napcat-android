@@ -1,0 +1,51 @@
+{
+  "_comment": "可选：把下列 4 个键插入 astrbot/core/config/default.py 的 provider_group.metadata.provider.config_template（4.29.3 约 L1319 起），才会出现在「新建模型提供商」下拉里。仅作核心补丁片段，未应用到仓库。",
+  "OpenCode（OpenAI 兼容）": {
+    "id": "opencode",
+    "provider": "opencode",
+    "type": "openai_chat_completion",
+    "provider_type": "chat_completion",
+    "enable": true,
+    "key": [],
+    "api_base": "https://opencode.ai/inference/openai/v1",
+    "timeout": 120,
+    "proxy": "",
+    "custom_headers": {}
+  },
+  "OpenCode（Anthropic 兼容）": {
+    "id": "opencode-anthropic",
+    "provider": "opencode",
+    "type": "anthropic_chat_completion",
+    "provider_type": "chat_completion",
+    "enable": true,
+    "key": [],
+    "api_base": "https://opencode.ai/inference/anthropic",
+    "timeout": 120,
+    "proxy": "",
+    "custom_headers": {}
+  },
+  "CommandCode（OpenAI 兼容）": {
+    "id": "commandcode",
+    "provider": "commandcode",
+    "type": "openai_chat_completion",
+    "provider_type": "chat_completion",
+    "enable": true,
+    "key": [],
+    "api_base": "https://api.commandcode.ai/provider/v1",
+    "timeout": 120,
+    "proxy": "",
+    "custom_headers": {}
+  },
+  "CommandCode（Anthropic 兼容）": {
+    "id": "commandcode-anthropic",
+    "provider": "commandcode",
+    "type": "anthropic_chat_completion",
+    "provider_type": "chat_completion",
+    "enable": true,
+    "key": [],
+    "api_base": "https://api.commandcode.ai/provider/v1",
+    "timeout": 120,
+    "proxy": "",
+    "custom_headers": {}
+  }
+}

@@ -1,0 +1,532 @@
+package io.astrbot.android.runtime
+
+import android.content.Context
+import android.net.Uri
+import android.system.Os
+import io.astrbot.android.AppText
+import io.astrbot.android.R
+import io.astrbot.android.checkLocalized
+import io.astrbot.android.LocalizedStateException
+import io.astrbot.android.core.ArchivePaths
+import io.astrbot.android.core.SecretRedactor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.apache.commons.compress.archivers.zip.ZipFile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.InetAddress
+import java.net.Socket
+import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+
+data class NapCatConfiguration(
+    val programInstalled: Boolean = false,
+    val injected: Boolean = false,
+    val qqInstalled: Boolean = false,
+    val version: String? = null,
+    val uin: String? = null,
+)
+
+/** Port and account observations read from the guest without starting a process. */
+data class NapCatProbe(val oneBotListening: Boolean = false, val astrBotListening: Boolean = false, val onlineUin: String? = null)
+
+/**
+ * Owns the immutable parts of the NapCat integration: the imported program directory,
+ * the injection into the App-managed Linux QQ, and the OneBot/AstrBot configuration.
+ * Process lifetime belongs to [NapCatEngine]; nothing here rewrites the PRoot guest.
+ */
+class NapCatRepository(private val context: Context) {
+    val directory = File(context.filesDir, "manager/extensions/napcat")
+    val program = File(directory, "program")
+    val stagedPackage = File(context.filesDir, "staging/napcat-package.zip")
+    private val marker = File(directory, "napcat.json")
+    private val tokenFile = File(directory, "onebot-token")
+    private val uinFile = File(directory, "qq-number")
+    private val launcher = File(directory, "napcat.sh")
+    private val runtime = BootstrapRuntime(context)
+    private val preferences = context.getSharedPreferences("manager", Context.MODE_PRIVATE)
+    private val qqRoot = File(context.filesDir, "manager/extensions/desktop/qq/opt/QQ")
+    private val qqApp get() = File(qqRoot, "resources/app")
+    private val client by lazy {
+        OkHttpClient.Builder().connectTimeout(1, TimeUnit.SECONDS).readTimeout(2, TimeUnit.SECONDS)
+            .callTimeout(3, TimeUnit.SECONDS).followRedirects(false).build()
+    }
+
+    fun desired() = preferences.getBoolean("desired_napcat", false)
+    fun setDesired(value: Boolean) { check(preferences.edit().putBoolean("desired_napcat", value).commit()) }
+
+    /** The Linux QQ build this integration was verified against. */
+    val qqVersion: String by lazy {
+        runCatching {
+            context.assets.open("runtime/desktop/sources.json").bufferedReader().use { JSONObject(it.readText()) }
+                .getJSONObject("qq").getString("version")
+        }.getOrDefault("3.2.32-51802")
+    }
+
+    fun prepareAssets() {
+        directory.mkdirs(); Os.chmod(directory.path, 448)
+        val contents = context.assets.open("runtime/napcat/napcat.sh").use { it.readBytes() }
+        if (!launcher.isFile || !launcher.readBytes().contentEquals(contents)) {
+            val staged = File(directory, "napcat.sh.new")
+            staged.writeBytes(contents); Os.chmod(staged.path, 448); Os.rename(staged.path, launcher.path)
+        }
+    }
+
+    fun configuration(): NapCatConfiguration {
+        val record = runCatching { DurableFiles.read(marker) }.getOrNull()
+        val installed = record?.optInt("schemaVersion") == 1 && File(program, "napcat.mjs").isFile &&
+            File(program, ARM64_MODULE).isFile && !File(directory, "program.pending").exists()
+        val packageFile = File(qqApp, "package.json")
+        val qq = File(qqRoot, "qq").isFile && packageFile.isFile
+        val main = runCatching { JSONObject(packageFile.readText()).optString("main") }.getOrNull()
+        val injected = installed && qq && main == LOADER_MAIN && File(qqApp, LOADER).isFile
+        return NapCatConfiguration(installed, injected, qq, record?.optJSONObject("package")?.optString("version"), uin())
+    }
+
+    fun uin(): String? = runCatching { uinFile.readText().trim() }.getOrNull()
+        ?.takeIf { it.matches(Regex("[0-9]{5,20}")) }
+
+    /** Persist the selected archive, bounded and outside the guest, before the service verifies it. */
+    suspend fun stagePackage(uri: Uri): Long = withContext(Dispatchers.IO) {
+        val target = stagedPackage
+        target.parentFile?.mkdirs()
+        val staged = File(target.parentFile, target.name + ".part")
+        staged.delete()
+        var total = 0L
+        try {
+            val input = checkNotNull(context.contentResolver.openInputStream(uri)) { AppText.get(R.string.napcat_package_unreadable) }
+            input.use { source ->
+                java.io.FileOutputStream(staged).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        checkLocalized(total <= MAX_PACKAGE_BYTES) { AppText.get(R.string.napcat_package_too_large) }
+                        output.write(buffer, 0, count)
+                    }
+                    output.fd.sync()
+                }
+            }
+            checkLocalized(staged.length() == total && staged.renameTo(target)) { AppText.get(R.string.napcat_package_copy_failed) }
+            Os.chmod(target.path, 384)
+            total
+        } finally { staged.delete() }
+    }
+
+    fun stagedPackageDigest(): String? = runCatching { CpolarRepository.digest(stagedPackage) }.getOrNull()
+
+    /** Verify the pinned arm64 build, unpack it into the fixed guest directory and inject it. */
+    suspend fun install(progress: (String) -> Unit) = withContext(Dispatchers.IO) {
+        checkLocalized(runtime.abi == "arm64-v8a") { AppText.get(R.string.napcat_arm64_only) }
+        checkLocalized(File(runtime.rootfs, ".astrbot-bootstrap.json").isFile) { AppText.get(R.string.cpolar_initialize_first) }
+        prepareAssets()
+        progress(AppText.get(R.string.napcat_verify_package))
+        val source = stagedPackage
+        checkLocalized(source.isFile) { AppText.get(R.string.napcat_package_missing) }
+        val actual = CpolarRepository.digest(source)
+        checkLocalized(source.length() == PACKAGE.bytes && actual == PACKAGE.sha256) {
+            AppText.get(R.string.napcat_package_mismatch, PACKAGE.sha256, actual)
+        }
+        progress(AppText.get(R.string.napcat_extract_package))
+        val pending = File(directory, "program.pending")
+        DurableFiles.delete(pending)
+        checkLocalized(pending.mkdirs()) { AppText.get(R.string.napcat_extract_failed) }
+        try {
+            extract(source, pending) { count -> if (count % 2000 == 0) progress(AppText.get(R.string.napcat_extract_entries, count)) }
+            checkLocalized(File(pending, "napcat.mjs").isFile) { AppText.get(R.string.napcat_package_layout) }
+            checkLocalized(File(pending, ARM64_MODULE).isFile) { AppText.get(R.string.napcat_package_arch) }
+            copyPreviousConfig(pending)
+            val previous = File(directory, "program.previous")
+            DurableFiles.delete(previous)
+            if (program.exists()) DurableFiles.move(program, previous)
+            try {
+                DurableFiles.move(pending, program)
+                writeMarker()
+            } catch (failure: Throwable) {
+                if (program.exists()) DurableFiles.move(program, pending)
+                if (previous.exists()) DurableFiles.move(previous, program)
+                throw failure
+            }
+            DurableFiles.delete(previous)
+            stagedPackage.delete()
+        } finally { if (pending.exists()) DurableFiles.delete(pending) }
+        progress(AppText.get(R.string.napcat_injecting))
+        writeOneBotConfigs()
+        // A QQ that is not installed yet is injected lazily once it appears.
+        if (File(qqRoot, "qq").isFile) inject()
+    }
+
+    /** The pinned package ships inside the APK, so a first run needs no manual import. */
+    private val bundledPackage get() = "napcat/${PACKAGE.fileName}"
+
+    /**
+     * Release the bundled package into the staging file and install it. The digest is
+     * verified against the pinned value before anything is unpacked; the manual import
+     * path stays available and shares the same staging file.
+     */
+    suspend fun releaseBundled(progress: (String) -> Unit): Boolean = withContext(Dispatchers.IO) {
+        if (configuration().programInstalled) return@withContext true
+        progress(AppText.get(R.string.napcat_bundled_release))
+        val target = stagedPackage
+        target.parentFile?.mkdirs()
+        if (!(target.isFile && target.length() == PACKAGE.bytes && CpolarRepository.digest(target) == PACKAGE.sha256)) {
+            val staged = File(target.parentFile, target.name + ".part")
+            staged.delete()
+            try {
+                context.assets.open(bundledPackage).use { source ->
+                    java.io.FileOutputStream(staged).use { output ->
+                        val buffer = ByteArray(128 * 1024)
+                        var total = 0L
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val count = source.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            checkLocalized(total <= MAX_PACKAGE_BYTES) { AppText.get(R.string.napcat_package_too_large) }
+                            output.write(buffer, 0, count)
+                        }
+                        output.fd.sync()
+                    }
+                }
+                checkLocalized(staged.length() == PACKAGE.bytes && staged.renameTo(target)) {
+                    AppText.get(R.string.napcat_package_copy_failed)
+                }
+                Os.chmod(target.path, 384)
+            } finally { staged.delete() }
+        }
+        install(progress)
+        true
+    }
+
+    /** Best-effort release used when the NapCat page opens: a failure only leaves the manual path. */
+    suspend fun ensureBundled(progress: (String) -> Unit = {}): Boolean =
+        runCatching { releaseBundled(progress) }.getOrDefault(false)
+
+    private suspend fun extract(source: File, target: File, onEntry: (Int) -> Unit) {
+        val root = target.canonicalFile.toPath()
+        var entries = 0
+        var written = 0L
+        try { ZipFile.builder().setFile(source).get().use { archive ->
+            val enumeration = archive.entries
+            while (enumeration.hasMoreElements()) {
+                currentCoroutineContext().ensureActive()
+                val entry = enumeration.nextElement()
+                if (entry.isDirectory) continue
+                val name = entry.name.replace('\\', '/')
+                // NapCat's runtime defaults are needed, but the user-editable OneBot/WebUI
+                // files are generated by the App instead of being taken from the archive.
+                if (name.startsWith("__MACOSX/") || USER_CONFIG.matches(name)) continue
+                checkLocalized(!entry.isUnixSymlink) { AppText.get(R.string.napcat_package_unsafe) }
+                val path = runCatching { ArchivePaths.entry(root, name) }.getOrElse { throw LocalizedStateException(AppText.get(R.string.napcat_package_unsafe), it) }
+                checkLocalized(entry.size in 0..MAX_ENTRY_BYTES) { AppText.get(R.string.napcat_package_unsafe) }
+                written += entry.size
+                checkLocalized(written <= MAX_UNPACKED_BYTES) { AppText.get(R.string.napcat_package_too_large) }
+                path.parent.toFile().mkdirs()
+                archive.getInputStream(entry).use { input -> path.toFile().outputStream().use { input.copyTo(it) } }
+                Os.chmod(path.toString(), (entry.unixMode.takeIf { it != 0 } ?: 420) and 511)
+                entries++
+                onEntry(entries)
+            }
+        } } catch (failure: java.io.IOException) {
+            throw LocalizedStateException(AppText.get(R.string.napcat_extract_failed), failure)
+        }
+        checkLocalized(entries > 0) { AppText.get(R.string.napcat_extract_failed) }
+    }
+
+    /** An upgrade must not discard the account's OneBot/WebUI configuration. */
+    private fun copyPreviousConfig(pending: File) {
+        val config = File(program, "config")
+        if (!config.isDirectory || File(pending, "config").exists()) return
+        val target = File(pending, "config").apply { mkdirs() }
+        config.listFiles().orEmpty().forEach { file ->
+            if (!file.isFile || java.nio.file.Files.isSymbolicLink(file.toPath()) || file.length() > 512 * 1024) return@forEach
+            file.copyTo(File(target, file.name), overwrite = true)
+        }
+    }
+
+    private fun writeMarker() {
+        DurableFiles.write(marker, JSONObject().put("schemaVersion", 1)
+            .put("package", JSONObject().put("version", PACKAGE.version).put("sha256", PACKAGE.sha256).put("bytes", PACKAGE.bytes))
+            .put("installedAt", java.time.Instant.now().toString()))
+    }
+
+    /** Inject the module loader and point QQ's package main at it. */
+    fun inject() {
+        checkLocalized(File(program, "napcat.mjs").isFile) { AppText.get(R.string.napcat_install_first) }
+        val packageFile = File(qqApp, "package.json")
+        checkLocalized(packageFile.isFile) { AppText.get(R.string.napcat_qq_missing) }
+        val document = runCatching { JSONObject(packageFile.readText()) }.getOrElse {
+            throw LocalizedStateException(AppText.get(R.string.napcat_qq_package_invalid), it)
+        }
+        val backup = File(qqApp, "package.original.json")
+        if (!backup.isFile && document.optString("main") != LOADER_MAIN) writeTextAtomic(backup, packageFile.readText())
+        val loader = "const { pathToFileURL } = require('node:url');\n" +
+            "import(pathToFileURL(${JSONObject.quote("$GUEST/program/napcat.mjs")}).href);\n"
+        writeTextAtomic(File(qqApp, LOADER), loader)
+        document.put("main", LOADER_MAIN)
+        writeTextAtomic(packageFile, document.toString(2) + "\n")
+    }
+
+    /** Restore QQ to its shipped shape so install/update assertions keep holding. */
+    fun detach() {
+        val packageFile = File(qqApp, "package.json")
+        if (!packageFile.isFile) return
+        val backup = File(qqApp, "package.original.json")
+        val main = runCatching { JSONObject(packageFile.readText()).optString("main") }.getOrNull()
+        if (backup.isFile) {
+            val original = runCatching { backup.readText() }.getOrNull()
+            if (main != PRISTINE_MAIN && original != null && original.isNotBlank()) writeTextAtomic(packageFile, original)
+            backup.delete()
+        } else if (main == LOADER_MAIN) {
+            val document = runCatching { JSONObject(packageFile.readText()) }.getOrNull()
+            if (document != null) {
+                document.put("main", PRISTINE_MAIN)
+                writeTextAtomic(packageFile, document.toString(2) + "\n")
+            }
+        }
+        File(qqApp, LOADER).delete()
+    }
+
+    /** Re-apply the injection after a QQ install, update or restore that replaced resources/app. */
+    fun reconcileInjection() {
+        val current = configuration()
+        if (!current.programInstalled || !current.qqInstalled || current.injected) return
+        inject()
+        writeOneBotConfigs()
+    }
+
+    fun token(): String {
+        val existing = runCatching { tokenFile.readText().trim() }.getOrNull().orEmpty()
+        if (existing.matches(Regex("[A-Za-z0-9_-]{8,128}"))) return existing
+        val value = "napcat-" + ByteArray(12).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+        writeTextAtomic(tokenFile, value)
+        Os.chmod(tokenFile.path, 384)
+        return value
+    }
+
+    /** OneBot keeps the 3001 server and also connects to AstrBot's 6199 reverse socket. */
+    fun writeOneBotConfigs() {
+        if (!File(program, "napcat.mjs").isFile) return
+        val secret = token()
+        val config = File(program, "config").apply { mkdirs() }
+        val webui = File(config, "webui.json")
+        if (!webui.isFile) writeJsonAtomic(webui, JSONObject().put("host", "127.0.0.1")
+            .put("port", WEBUI_PORT).put("token", secret))
+        for (file in configFiles()) {
+            val document = runCatching { JSONObject(file.readText()) }.getOrNull() ?: continue
+            mergeOneBot(document, secret)
+            writeJsonAtomic(file, document)
+        }
+    }
+
+    private fun configFiles(): List<File> {
+        val config = File(program, "config")
+        val template = File(config, "onebot11.json")
+        val accounts = config.listFiles().orEmpty()
+            .filter { ONE_BOT_ACCOUNT.matches(it.name) && it.isFile }
+            .sortedBy { it.name }
+        return (listOf(template) + accounts).distinct()
+    }
+
+    private fun mergeOneBot(document: JSONObject, secret: String) {
+        val network = document.optJSONObject("network") ?: JSONObject().also { document.put("network", it) }
+        val servers = network.array("websocketServers")
+        val server = servers.firstOrNull { it.optInt("port") == ONEBOT_PORT }
+        if (server == null) {
+            servers += JSONObject().put("name", "AstrBot Manager").put("enable", true).put("host", "127.0.0.1")
+                .put("port", ONEBOT_PORT).put("messagePostFormat", "array").put("reportSelfMessage", false)
+                .put("token", secret).put("enableForcePushEvent", true).put("debug", false).put("heartInterval", 30000)
+        } else {
+            server.put("enable", true).put("host", "127.0.0.1").put("token", secret)
+        }
+        network.put("websocketServers", JSONArray(servers))
+        val clients = network.array("websocketClients")
+        val client = clients.firstOrNull { it.optString("url").contains(":$ASTRBOT_REVERSE_PORT/") }
+        if (client == null) {
+            clients += JSONObject().put("name", "AstrBot").put("enable", true)
+                .put("url", "ws://127.0.0.1:$ASTRBOT_REVERSE_PORT/ws").put("messagePostFormat", "array")
+                .put("reportSelfMessage", false).put("token", secret).put("reconnectInterval", 5000)
+                .put("heartInterval", 30000).put("debug", false)
+        } else {
+            client.put("enable", true).put("url", "ws://127.0.0.1:$ASTRBOT_REVERSE_PORT/ws").put("token", secret)
+        }
+        network.put("websocketClients", JSONArray(clients))
+    }
+
+    private fun JSONObject.array(name: String): MutableList<JSONObject> {
+        val values = optJSONArray(name) ?: return mutableListOf()
+        return (0 until values.length()).mapNotNull { values.optJSONObject(it) }.toMutableList()
+    }
+
+    /** After the first scan the account file exists; patch it, remember the account and quick-restart. */
+    fun applyLogin(): String {
+        if (!File(program, "napcat.mjs").isFile) throw LocalizedStateException(AppText.get(R.string.napcat_install_first))
+        writeOneBotConfigs()
+        val account = configFiles().firstNotNullOfOrNull { file ->
+            ONE_BOT_ACCOUNT.matchEntire(file.name)?.groupValues?.get(1)?.takeIf { it.matches(Regex("[0-9]{5,20}")) }
+        } ?: throw LocalizedStateException(AppText.get(R.string.napcat_login_missing))
+        writeTextAtomic(uinFile, account)
+        Os.chmod(uinFile.path, 384)
+        return account
+    }
+
+    /**
+     * Keep AstrBot's aiocqhttp platform in line with the token and reverse port.
+     * AstrBot must be stopped by the caller: it rewrites this file on shutdown.
+     */
+    fun applyAstrBotPlatform() {
+        val secret = token()
+        val file = File(context.filesDir, "persistent/astrbot/data/cmd_config.json")
+        checkLocalized(file.isFile && file.length() <= 8L * 1024 * 1024) { AppText.get(R.string.napcat_astrbot_config_missing) }
+        val document = runCatching { JSONObject(file.readText().removePrefix("\uFEFF")) }.getOrElse {
+            throw LocalizedStateException(AppText.get(R.string.napcat_astrbot_config_missing), it)
+        }
+        val platforms = document.array("platform")
+        val existing = platforms.firstOrNull { it.optString("id") == ASTRBOT_PLATFORM_ID }
+        checkLocalized(existing == null || existing.optString("type") == "aiocqhttp") { AppText.get(R.string.napcat_astrbot_conflict) }
+        val target = existing ?: JSONObject().put("id", ASTRBOT_PLATFORM_ID)
+        target.put("type", "aiocqhttp").put("enable", true).put("use_ws_reverse", true)
+            .put("ws_reverse_host", "127.0.0.1").put("ws_reverse_port", ASTRBOT_REVERSE_PORT)
+            .put("ws_reverse_token", secret)
+        if (existing == null) platforms += target
+        document.put("platform", JSONArray(platforms))
+        DurableFiles.write(file, document)
+    }
+
+    /** Remove only the platform this integration created; never touch other adapters. */
+    fun removeAstrBotPlatform(): Boolean {
+        val file = File(context.filesDir, "persistent/astrbot/data/cmd_config.json")
+        if (!file.isFile || file.length() > 8L * 1024 * 1024) return false
+        val document = runCatching { JSONObject(file.readText().removePrefix("\uFEFF")) }.getOrNull() ?: return false
+        val platforms = document.array("platform")
+        val remaining = platforms.filterNot { it.optString("id") == ASTRBOT_PLATFORM_ID && it.optString("type") == "aiocqhttp" }
+        if (remaining.size == platforms.size) return false
+        document.put("platform", JSONArray(remaining))
+        DurableFiles.write(file, document)
+        return true
+    }
+
+    fun hasAstrBotPlatform(): Boolean = runCatching {
+        val file = File(context.filesDir, "persistent/astrbot/data/cmd_config.json")
+        if (!file.isFile || file.length() > 8L * 1024 * 1024) return false
+        JSONObject(file.readText().removePrefix("\uFEFF")).array("platform")
+            .any { it.optString("id") == ASTRBOT_PLATFORM_ID && it.optString("type") == "aiocqhttp" }
+    }.getOrDefault(false)
+
+    suspend fun probe(queryLogin: Boolean = true): NapCatProbe = withContext(Dispatchers.IO) {
+        NapCatProbe(oneBotListening(), astrBotListening(), if (queryLogin) onlineAccount() else null)
+    }
+
+    private fun oneBotListening(): Boolean = runCatching {
+        client.newCall(Request.Builder().url("http://127.0.0.1:$ONEBOT_PORT/").build()).execute().use { it.code == 426 }
+    }.getOrDefault(false)
+
+    private fun astrBotListening(): Boolean = runCatching {
+        Socket().use { it.connect(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), ASTRBOT_REVERSE_PORT), 700) }
+        true
+    }.getOrDefault(false)
+
+    /** Ask NapCat for the signed-in account; an unauthenticated socket closes without an answer. */
+    private suspend fun onlineAccount(): String? = withTimeoutOrNull(3_000) {
+        suspendCancellableCoroutine { continuation ->
+            val secret = runCatching { token() }.getOrNull()
+            val request = Request.Builder().url("ws://127.0.0.1:$ONEBOT_PORT/").apply {
+                if (!secret.isNullOrBlank()) header("Authorization", "Bearer $secret")
+            }.build()
+            val socket = client.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send("{\"action\":\"get_login_info\",\"echo\":\"napcat-status\"}")
+                }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val value = runCatching { JSONObject(text) }.getOrNull() ?: return
+                    if (value.optString("echo") != "napcat-status") return
+                    val account = value.optJSONObject("data")?.opt("user_id")?.toString()
+                        ?.takeIf { it.matches(Regex("[0-9]{5,20}")) }
+                    if (continuation.isActive) continuation.resume(account)
+                    webSocket.close(1000, null)
+                }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (continuation.isActive) continuation.resume(null)
+                }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
+            })
+            continuation.invokeOnCancellation { socket.cancel() }
+        }
+    }
+
+    fun diagnosticTail(): String = buildString {
+        append(RuntimeStore.log(context, LogCategory.NAPCAT).tail())
+        val server = File(program, "logs")
+        server.listFiles().orEmpty().filter { it.isFile && it.length() in 1..(2 * 1024 * 1024) }
+            .sortedBy { it.name }.take(4).forEach { file ->
+                append("\n[${file.name}]\n").append(SecretRedactor.redact(file.readText().takeLast(8000)))
+            }
+    }.takeLast(120000)
+
+    fun uninstall() {
+        setDesired(false)
+        detach()
+        DurableFiles.delete(program)
+        listOf("program.pending", "program.previous").forEach { DurableFiles.delete(File(directory, it)) }
+        DurableFiles.delete(marker)
+        uinFile.delete()
+        stagedPackage.delete()
+    }
+
+    fun close() {
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
+
+    private fun writeTextAtomic(file: File, value: String) {
+        file.parentFile?.mkdirs()
+        val staged = File(file.parentFile, file.name + ".new")
+        try {
+            staged.writeText(value)
+            Os.chmod(staged.path, 420)
+            Os.rename(staged.path, file.path)
+        } finally { staged.delete() }
+    }
+
+    private fun writeJsonAtomic(file: File, value: JSONObject) = writeTextAtomic(file, value.toString(2) + "\n")
+
+    data class PackageSpec(val fileName: String, val bytes: Long, val sha256: String, val version: String)
+
+    companion object {
+        const val GUEST = "/manager/extensions/napcat"
+        const val ONEBOT_PORT = 3001
+        const val ASTRBOT_REVERSE_PORT = 6199
+        const val WEBUI_PORT = 6099
+        const val PRISTINE_MAIN = "./application.asar/app_launcher/index.js"
+        const val LOADER_MAIN = "./loadNapCat.js"
+        const val LOADER = "loadNapCat.js"
+        const val ARM64_MODULE = "native/napi2native/napi2native.linux.arm64.node"
+        const val ASTRBOT_PLATFORM_ID = "napcat"
+        private const val MAX_PACKAGE_BYTES = 128L * 1024 * 1024
+        private const val MAX_ENTRY_BYTES = 256L * 1024 * 1024
+        private const val MAX_UNPACKED_BYTES = 768L * 1024 * 1024
+        private val ONE_BOT_ACCOUNT = Regex("onebot11_([0-9]{5,20})\\.json")
+        private val USER_CONFIG = Regex("config/(webui\\.json|onebot11(_[0-9]{5,20})?\\.json)")
+
+        /** The arm64 rebuild verified on a real device; NapCat and QQ versions are pinned together. */
+        val PACKAGE = PackageSpec(
+            fileName = "NapCat.Shell-4.18.41-linux-arm64-rebuild.zip",
+            bytes = 12_528_893,
+            sha256 = "2473cc7d933d82e672118f71ca20f6f4ec4d433b6411677fcd6ca2c9aebdcecc",
+            version = "4.18.41",
+        )
+    }
+}
