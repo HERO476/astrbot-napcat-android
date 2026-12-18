@@ -66,6 +66,46 @@ class NapCatEngine(private val context: Context, private val scope: CoroutineSco
             NapCatStore.state.update { it.copy(starting = false) }
             throw failure
         }
+        // A live launcher alone does not mean the login/QR window is mapped. Wait for a real
+        // viewable QQ window; if it starts hidden/unmapped, raise+map+focus it, then leave a
+        // short grace window for Electron to paint the QR code before reporting running.
+        val focused = java.util.concurrent.atomic.AtomicBoolean(false)
+        val window = try {
+            withTimeoutOrNull(180_000) {
+                while (owned.process.isAlive) {
+                    val windows = qqWindowCandidates()
+                    val visible = windows.firstOrNull { it.viewable }
+                    if (visible != null) return@withTimeoutOrNull visible
+                    val candidate = windows.maxByOrNull { it.width * it.height }
+                    if (candidate != null && focused.compareAndSet(false, true)) {
+                        focusWindow(candidate.id)
+                    }
+                    delay(1000)
+                }
+                null
+            }
+        } catch (failure: Throwable) {
+            cleanupFailedStart(owned, AppText.get(R.string.qq_window_timeout))
+            throw failure
+        }
+        if (window == null || !owned.process.isAlive) {
+            cleanupFailedStart(owned, AppText.get(R.string.qq_window_timeout))
+            throw io.astrbot.android.LocalizedStateException(AppText.get(R.string.qq_window_timeout))
+        }
+        RuntimeStore.log(context, LogCategory.NAPCAT).append(
+            "[QQ] login window mapped: ${window.id} ${window.width}x${window.height} \"${window.title}\"",
+        )
+        try {
+            delay(3000)
+            if (!owned.process.isAlive) {
+                // QQ exited during the render grace period: terminate/recover and clear starting before throwing.
+                cleanupFailedStart(owned, AppText.get(R.string.qq_window_timeout))
+                throw io.astrbot.android.LocalizedStateException(AppText.get(R.string.qq_window_timeout))
+            }
+        } catch (failure: CancellationException) {
+            cleanupFailedStart(owned, AppText.get(R.string.qq_window_timeout))
+            throw failure
+        }
         process = owned
         NapCatStore.state.update { it.copy(running = true, starting = false, error = null, oneBotListening = false) }
         output = scope.launch(Dispatchers.IO) {
@@ -100,18 +140,71 @@ class NapCatEngine(private val context: Context, private val scope: CoroutineSco
         refresh()
     }
 
-    /** QQ is Electron: it needs the guest X display the desktop extension provides. */
+    /** QQ is Electron: it needs Xvfb plus the x11vnc/noVNC desktop chain to be ready. */
     private suspend fun awaitDisplay() {
-        val ready = withTimeoutOrNull(60_000) {
+        val ready = withTimeoutOrNull(90_000) {
             while (true) {
                 val result = runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
                     "/usr/bin/xdpyinfo", "-display", ":20", timeoutSeconds = 5)
-                if (result.exitCode == 0) return@withTimeoutOrNull true
-                delay(500)
+                if (result.exitCode == 0 && DesktopStore.state.value.webUiReady) return@withTimeoutOrNull true
+                delay(400)
             }
             @Suppress("UNREACHABLE_CODE") false
         }
         checkLocalized(ready == true) { AppText.get(R.string.napcat_display_missing) }
+    }
+
+    private data class QqWindow(val id: String, val width: Int, val height: Int, val viewable: Boolean, val title: String)
+
+    private suspend fun qqWindowCandidates(): List<QqWindow> {
+        val tree = runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
+            "/usr/bin/xwininfo", "-root", "-tree", timeoutSeconds = 5)
+        if (tree.exitCode != 0) return emptyList()
+        val geometry = Regex("""(0x[0-9a-fA-F]+)\s+"([^"]*)"[^\n]*?\s(\d+)x(\d+)\+(-?\d+)\+(-?\d+)""")
+        val result = mutableListOf<QqWindow>()
+        for (line in tree.output.lineSequence()) {
+            if (!line.contains("qq", ignoreCase = true)) continue
+            val match = geometry.find(line) ?: continue
+            val id = match.groupValues[1]
+            val title = match.groupValues[2]
+            val width = match.groupValues[3].toIntOrNull() ?: 0
+            val height = match.groupValues[4].toIntOrNull() ?: 0
+            if (width < 120 || height < 120) continue
+            val info = runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
+                "/usr/bin/xwininfo", "-id", id, timeoutSeconds = 5)
+            val viewable = info.exitCode == 0 && info.output.contains("Map State: IsViewable")
+            result.add(QqWindow(id, width, height, viewable, title))
+        }
+        return result.distinctBy { it.id }
+    }
+
+    private suspend fun focusWindow(id: String): Boolean {
+        desktop.prepareAssets()
+        val result = runCatching {
+            runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
+                "/usr/bin/python3", "${DesktopRepository.GUEST}/window_focus.py", id, timeoutSeconds = 8)
+        }.getOrNull()
+        val ok = result?.exitCode == 0
+        RuntimeStore.log(context, LogCategory.NAPCAT).append(
+            "[QQ] focus window $id: ${if (ok) "ok" else "failed"} ${result?.output?.trim()?.take(160).orEmpty()}",
+        )
+        return ok
+    }
+
+    /** User-triggered retry from the QR page: raise/map/focus the QQ login window if present. */
+    suspend fun focusLoginWindow(): Boolean = withContext(Dispatchers.IO) {
+        val windows = qqWindowCandidates()
+        val candidate = windows.firstOrNull { it.viewable } ?: windows.maxByOrNull { it.width * it.height } ?: return@withContext false
+        focusWindow(candidate.id)
+    }
+
+    private suspend fun cleanupFailedStart(owned: Owned, error: String) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            terminate(owned.process)
+            runCatching { owned.process.inputStream.close() }
+            runCatching { desktop.recoverProcesses("qq", owned.session) }
+            NapCatStore.state.update { it.copy(starting = false, running = false, oneBotListening = false, error = error) }
+        }
     }
 
     private fun launch(): Owned {

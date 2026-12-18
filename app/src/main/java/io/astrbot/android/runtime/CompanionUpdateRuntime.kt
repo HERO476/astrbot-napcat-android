@@ -1,0 +1,198 @@
+package io.astrbot.android.runtime
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import io.astrbot.android.BuildConfig
+import io.astrbot.android.CompanionUpdateRepository
+import io.astrbot.android.CompanionUpdateResult
+import io.astrbot.android.core.CompanionUpdateNormalizer
+import io.astrbot.android.core.UpdateCheckSchedule
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class CompanionUpdateUiState(
+    val autoCheckEnabled: Boolean = true,
+    val checking: Boolean = false,
+    val result: CompanionUpdateResult? = null,
+    val lastAttemptAtMillis: Long = 0L,
+    val lastCheckedAtMillis: Long = 0L,
+    val hasUpdate: Boolean = false,
+)
+
+/**
+ * Persists auto-check preference + last check result, throttles background checks to 24h,
+ * and coordinates manual/automatic checks through one in-flight mutex. Never downloads or installs.
+ */
+object CompanionUpdateRuntime {
+    private const val PREFS = "companion_update_checks"
+    private const val KEY_AUTO = "auto_enabled"
+    private const val KEY_ATTEMPT = "last_attempt_at"
+    private const val KEY_CHECKED = "last_checked_at"
+    private const val KEY_STATE = "result_state"
+    private const val KEY_MESSAGE = "result_message"
+    private const val KEY_HAS_UPDATE = "result_has_update"
+    private const val KEY_LATEST_VERSION = "result_latest_version"
+    private const val KEY_LATEST_NAME = "result_latest_name"
+    private const val KEY_NOTES = "result_notes"
+    private const val KEY_RELEASE_URL = "result_release_url"
+    private const val KEY_HTTP_CODE = "result_http_code"
+    private const val KEY_RATE_LIMITED = "result_rate_limited"
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mutex = Mutex()
+    private val started = AtomicBoolean(false)
+    private val _state = MutableStateFlow(CompanionUpdateUiState())
+    val state: StateFlow<CompanionUpdateUiState> = _state
+    private val lock = Any()
+    @Volatile private var appContext: Context? = null
+
+    /** Called from Application.onCreate; loads persisted state and starts a non-blocking due check. */
+    fun initialize(context: Context) {
+        val app = context.applicationContext
+        synchronized(lock) {
+            if (appContext == null) {
+                appContext = app
+                load(app)
+            }
+        }
+        if (!started.compareAndSet(false, true)) return
+        scope.launch { runCatching { checkIfDue(app, auto = true) } }
+    }
+
+    fun setAutoCheckEnabled(context: Context, enabled: Boolean) {
+        val app = context.applicationContext
+        prefs(app).edit().putBoolean(KEY_AUTO, enabled).apply()
+        _state.update { it.copy(autoCheckEnabled = enabled) }
+        if (enabled) scope.launch { runCatching { checkIfDue(app, auto = true) } }
+    }
+
+    /** Manual checks always run, bypassing the 24h throttle, and never throw. */
+    suspend fun manualCheck(context: Context): CompanionUpdateResult = mutex.withLock {
+        val app = context.applicationContext
+        val now = System.currentTimeMillis()
+        prefs(app).edit().putLong(KEY_ATTEMPT, now).apply()
+        _state.update { it.copy(checking = true, lastAttemptAtMillis = now) }
+        val result = performCheck(app)
+        persistResult(app, result, now)
+        result
+    }
+
+    /** Background/day throttle; returns null when disabled or within 24 hours of the last attempt. */
+    suspend fun checkIfDue(context: Context, auto: Boolean = true): CompanionUpdateResult? = mutex.withLock {
+        val app = context.applicationContext
+        if (appContext == null) synchronized(lock) { if (appContext == null) { appContext = app; load(app) } }
+        val current = _state.value
+        val now = System.currentTimeMillis()
+        if (auto && !current.autoCheckEnabled) return@withLock null
+        if (auto && !UpdateCheckSchedule.isDue(current.lastAttemptAtMillis, now, current.autoCheckEnabled)) {
+            return@withLock null
+        }
+        prefs(app).edit().putLong(KEY_ATTEMPT, now).apply()
+        _state.update { it.copy(checking = true, lastAttemptAtMillis = now) }
+        val result = performCheck(app)
+        persistResult(app, result, now)
+        result
+    }
+
+    fun releaseUrl(context: Context, preferred: String? = null): String =
+        preferred?.takeIf { it.isNotBlank() } ?: _state.value.result?.releaseUrl?.takeIf { it.isNotBlank() }
+        ?: CompanionUpdateRepository(context.applicationContext).releasePageUrl()
+
+    fun openReleasePage(context: Context, preferred: String? = null): Boolean = runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl(context, preferred))).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.applicationContext.startActivity(intent)
+    }.isSuccess
+
+    private suspend fun performCheck(app: Context): CompanionUpdateResult {
+        return try {
+            CompanionUpdateRepository(app).check()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (t: Throwable) {
+            CompanionUpdateResult(
+                state = "error",
+                message = "检查更新失败：${t.message ?: t.javaClass.simpleName}",
+                releaseUrl = CompanionUpdateRepository(app).releasePageUrl(),
+                checkedAtMillis = System.currentTimeMillis(),
+            )
+        }
+    }
+
+    private fun persistResult(app: Context, result: CompanionUpdateResult, now: Long) {
+        val stored = result.copy(checkedAtMillis = if (result.checkedAtMillis > 0L) result.checkedAtMillis else now)
+        prefs(app).edit()
+            .putLong(KEY_ATTEMPT, now)
+            .putLong(KEY_CHECKED, now)
+            .putString(KEY_STATE, stored.state)
+            .putString(KEY_MESSAGE, stored.message)
+            .putBoolean(KEY_HAS_UPDATE, stored.hasUpdate)
+            .putString(KEY_LATEST_VERSION, stored.latestVersion)
+            .putString(KEY_LATEST_NAME, stored.latestName)
+            .putString(KEY_NOTES, stored.notes)
+            .putString(KEY_RELEASE_URL, stored.releaseUrl)
+            .putInt(KEY_HTTP_CODE, stored.httpCode ?: -1)
+            .putBoolean(KEY_RATE_LIMITED, stored.rateLimited)
+            .apply()
+        _state.update {
+            it.copy(
+                checking = false,
+                result = stored,
+                lastAttemptAtMillis = now,
+                lastCheckedAtMillis = now,
+                hasUpdate = stored.hasUpdate,
+            )
+        }
+    }
+
+    private fun load(app: Context) {
+        val p = prefs(app)
+        val lastAttempt = p.getLong(KEY_ATTEMPT, 0L)
+        val lastChecked = p.getLong(KEY_CHECKED, 0L)
+        val stateValue = p.getString(KEY_STATE, null)
+        val latestVersion = p.getString(KEY_LATEST_VERSION, null)
+        val result = if (stateValue != null) {
+            val storedMessage = p.getString(KEY_MESSAGE, "").orEmpty()
+            val normalized = CompanionUpdateNormalizer.normalize(stateValue, storedMessage, latestVersion, BuildConfig.VERSION_NAME)
+            if (normalized?.changed == true) {
+                // The App was upgraded past the previously advertised release: refresh stale state/message.
+                p.edit().putString(KEY_STATE, normalized.state).putString(KEY_MESSAGE, normalized.message)
+                    .putBoolean(KEY_HAS_UPDATE, false).apply()
+            }
+            val http = p.getInt(KEY_HTTP_CODE, -1).takeIf { it > 0 }
+            CompanionUpdateResult(
+                state = normalized?.state ?: stateValue,
+                message = normalized?.message ?: storedMessage,
+                hasUpdate = normalized?.hasUpdate == true,
+                latestVersion = latestVersion,
+                latestName = p.getString(KEY_LATEST_NAME, null),
+                notes = if (normalized?.changed == true) null else p.getString(KEY_NOTES, null),
+                releaseUrl = p.getString(KEY_RELEASE_URL, "").orEmpty(),
+                checkedAtMillis = lastChecked,
+                httpCode = http,
+                rateLimited = p.getBoolean(KEY_RATE_LIMITED, false),
+            )
+        } else null
+        _state.value = CompanionUpdateUiState(
+            autoCheckEnabled = p.getBoolean(KEY_AUTO, true),
+            checking = false,
+            result = result,
+            lastAttemptAtMillis = lastAttempt,
+            lastCheckedAtMillis = lastChecked,
+            hasUpdate = result?.hasUpdate == true,
+        )
+    }
+
+    private fun prefs(app: Context) = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+}

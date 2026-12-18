@@ -12,14 +12,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 import java.util.UUID
 
 data class DesktopState(
     val configuration: DesktopConfiguration = DesktopConfiguration(), val running: Boolean = false,
-    val qqRunning: Boolean = false, val webUiReady: Boolean = false, val desired: Boolean = false,
+    val qqRunning: Boolean = false, val webUiReady: Boolean = false, val vncReady: Boolean = false, val desired: Boolean = false,
     val busy: Boolean = false, val paused: Boolean = false, val error: String? = null,
     val qqStarting: Boolean = false, val lanEnabled: Boolean = false, val lanPort: Int = 6082,
     val lanReady: Boolean = false,
@@ -76,12 +79,24 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
         output = drain(owned.process, "desktop")
         monitor = scope.launch(Dispatchers.IO) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
+            var lastSummary = ""
             while (isActive && process === owned && owned.process.isAlive) {
-                val ready = runCatching { client.newCall(Request.Builder().url(DesktopRepository.WEB_UI_URL).build())
+                val displayReady = File(runtime.rootfs, "tmp/.X11-unix/X20").exists() ||
+                    File(runtime.rootfs, "tmp/.X20-lock").exists()
+                val vncReady = runCatching {
+                    Socket().use { it.connect(InetSocketAddress("127.0.0.1", 5920), 600); true }
+                }.getOrDefault(false)
+                val webReady = runCatching { client.newCall(Request.Builder().url(DesktopRepository.WEB_UI_URL).build())
                     .execute().use { it.isSuccessful && it.peekBody(65536).string().contains("noVNC") } }.getOrDefault(false)
-                if (process === owned) DesktopStore.state.update { it.copy(webUiReady = ready,
+                val ready = displayReady && vncReady && webReady
+                val summary = "display=$displayReady vnc5920=$vncReady novnc6081=$webReady"
+                if (summary != lastSummary) {
+                    lastSummary = summary
+                    RuntimeStore.log(context, LogCategory.DESKTOP).append("[desktop] readiness $summary")
+                }
+                if (process === owned) DesktopStore.state.update { it.copy(webUiReady = ready, vncReady = vncReady,
                     error = if (ready) null else if (System.nanoTime() > deadline) AppText.get(R.string.desktop_unavailable) else null) }
-                delay(2000)
+                delay(1000)
             }
             lifecycle.withLock {
                 if (process === owned) {
@@ -94,7 +109,7 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
                         AppText.get(R.string.desktop_exited_code, code)
                     } catch (failure: CancellationException) { throw failure }
                     catch (_: Exception) { AppText.get(R.string.desktop_process_recovery_failed) }
-                    DesktopStore.state.update { it.copy(running = false, webUiReady = false, error = error) }
+                    DesktopStore.state.update { it.copy(running = false, webUiReady = false, vncReady = false, error = error) }
                 }
             }
         }
@@ -255,7 +270,7 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
         try { try { stopLanLocked() } finally { stopQqLocked() } }
         finally {
             try { finish("desktop", owned, previousOutput) }
-            finally { DesktopStore.state.update { it.copy(running = false, webUiReady = false, paused = paused) } }
+            finally { DesktopStore.state.update { it.copy(running = false, webUiReady = false, vncReady = false, paused = paused) } }
         }
     }
 

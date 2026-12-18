@@ -6,9 +6,11 @@ import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -28,6 +30,8 @@ import androidx.lifecycle.lifecycleScope
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.ServiceId
 import io.astrbot.android.runtime.BackgroundRecovery
+import io.astrbot.android.runtime.CompanionUpdateRuntime
+import io.astrbot.android.runtime.CompanionUpdateUiState
 import io.astrbot.android.runtime.DesktopStore
 import io.astrbot.android.runtime.NapCatStore
 import io.astrbot.android.runtime.RuntimeService
@@ -36,6 +40,9 @@ import io.astrbot.android.runtime.refreshInstallationSafely
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 internal enum class CompanionScreen(val title: String, val icon: Int) {
     HOME("首页", R.drawable.ic_home),
@@ -96,6 +103,8 @@ private fun CompanionRoot(activity: MainActivity) {
     val personaRepo = remember { CompanionPersonaRepository(context) }
     val updateRepo = remember { CompanionUpdateRepository(context) }
     val providerState by providerRepo.snapshot.collectAsStateWithLifecycle()
+    val updateState by CompanionUpdateRuntime.state.collectAsStateWithLifecycle()
+    val rootScope = rememberCoroutineScope()
     var personaState by remember { mutableStateOf(CompanionPersonaSnapshot()) }
 
     LaunchedEffect(Unit) {
@@ -169,9 +178,24 @@ private fun CompanionRoot(activity: MainActivity) {
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                            Text("v${BuildConfig.VERSION_NAME}", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (updateState.hasUpdate) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.clickable(enabled = updateState.hasUpdate) {
+                                if (!CompanionUpdateRuntime.openReleasePage(context)) message = "无法打开浏览器"
+                            },
+                        ) {
+                            Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (updateState.hasUpdate) {
+                                    Box(Modifier.size(8.dp).background(Color(0xFFD93025), CircleShape))
+                                }
+                                Text(
+                                    if (updateState.hasUpdate) "有新版本 ${versionLabel(updateState.result?.latestVersion)}" else "v${BuildConfig.VERSION_NAME}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (updateState.hasUpdate) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
                         }
                     }
                     if (manager.busy) {
@@ -236,9 +260,19 @@ private fun CompanionRoot(activity: MainActivity) {
                                 layout = widthClass,
                                 manager = manager, napcat = napcat, desktop = desktop,
                                 provider = providerState, persona = personaState,
+                                updateState = updateState,
                                 onNavigate = { screen = it; settingsSection = null },
                                 onTakeover = { takeover() },
                                 onOpenQr = { openQr(context) },
+                                onCheckUpdate = {
+                                    rootScope.launch {
+                                        val result = CompanionUpdateRuntime.manualCheck(context)
+                                        message = result.message
+                                    }
+                                },
+                                onOpenRelease = {
+                                    if (!CompanionUpdateRuntime.openReleasePage(context)) message = "无法打开浏览器"
+                                },
                             )
                             CompanionScreen.AI -> AiScreen(context, providerRepo, providerState, layout = widthClass, onMessage = { message = it })
                             CompanionScreen.QQ -> QqScreen(
@@ -255,6 +289,7 @@ private fun CompanionRoot(activity: MainActivity) {
                             CompanionScreen.UPDATE -> UpdateScreen(context, updateRepo, onMessage = { message = it })
                             CompanionScreen.SETTINGS -> SettingsScreen(
                                 context = context, manager = manager, provider = providerState, persona = personaState,
+                                updateState = updateState,
                                 layout = widthClass,
                                 section = settingsSection,
                                 onSection = { settingsSection = it },
@@ -282,9 +317,12 @@ private fun HomeScreen(
     desktop: io.astrbot.android.runtime.DesktopState,
     provider: ProviderSnapshot,
     persona: CompanionPersonaSnapshot,
+    updateState: CompanionUpdateUiState,
     onNavigate: (CompanionScreen) -> Unit,
     onTakeover: () -> Unit,
     onOpenQr: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onOpenRelease: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -402,6 +440,46 @@ private fun HomeScreen(
             ManagerActionButton("管理人格", { onNavigate(CompanionScreen.PERSONA) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
         }
     }
+    val updateCard: @Composable () -> Unit = {
+        ManagerSection("检查更新") {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (updateState.hasUpdate) {
+                    Box(Modifier.size(10.dp).background(Color(0xFFD93025), CircleShape))
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        when {
+                            updateState.hasUpdate -> "发现新版本 ${versionLabel(updateState.result?.latestVersion)}"
+                            updateState.checking -> "正在检查更新…"
+                            updateState.result?.state == "error" -> "上次检查失败"
+                            updateState.result == null -> "尚未检查更新"
+                            else -> "当前已是最新版本 v${BuildConfig.VERSION_NAME}"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "当前 v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）· " +
+                            (if (updateState.lastCheckedAtMillis > 0L) "上次检查 ${formatUpdateTime(updateState.lastCheckedAtMillis)}" else "点击检查更新"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            updateState.result?.message?.takeIf { it.isNotBlank() }?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall,
+                    color = if (updateState.result?.state == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                ManagerActionButton(if (updateState.checking) "检查中…" else "检查更新", onCheckUpdate,
+                    Modifier.weight(1f), ActionTone.PRIMARY, enabled = !updateState.checking && !manager.busy)
+                ManagerActionButton(if (updateState.hasUpdate) "打开发布页" else "打开发布页", onOpenRelease,
+                    Modifier.weight(1f), if (updateState.hasUpdate) ActionTone.ACCENT else ActionTone.NEUTRAL)
+            }
+            Text("自动更新检查默认每天一次（可在设置中关闭）；仅显示版本说明并打开发布页，不会静默下载或安装。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
     val permissionCard: @Composable () -> Unit = {
         ManagerSection("权限") {
             StatusLine("通知", if (notifications.value) "已授权" else "未授权", notifications.value)
@@ -451,12 +529,14 @@ private fun HomeScreen(
                     personaCard()
                 }
             }
+            updateCard()
             permissionCard()
         } else {
             runtimeCard()
             qqCard()
             aiCard()
             personaCard()
+            updateCard()
             permissionCard()
         }
     }
@@ -492,3 +572,12 @@ private fun PortBadge(label: String, ok: Boolean) {
 }
 
 private fun Int.ifZero(fallback: Int): Int = if (this == 0) fallback else this
+
+internal fun formatUpdateTime(millis: Long): String =
+    if (millis <= 0L) "尚未检查" else SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(millis))
+
+/** Normalizes a release tag for display so exactly one leading "v" is shown (never "vv1.0.7"). */
+internal fun versionLabel(raw: String?): String {
+    val clean = raw.orEmpty().trim().trimStart('v', 'V')
+    return if (clean.isBlank()) "v${BuildConfig.VERSION_NAME}" else "v$clean"
+}

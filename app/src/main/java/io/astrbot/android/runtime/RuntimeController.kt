@@ -599,6 +599,11 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     napcat.refresh()
                 }
                 "napcat-cleanup" -> { napcat.cleanup(); napcat.refresh() }
+                "napcat-focus-window" -> {
+                    val ok = napcat.focusLoginWindow()
+                    napcat.refresh()
+                    if (!ok) throw LocalizedStateException(AppText.get(R.string.qq_window_timeout))
+                }
                 "napcat-after-login" -> {
                     updateState { it.copy(phase = AppText.get(R.string.napcat_applying_login)) }
                     napcat.stop()

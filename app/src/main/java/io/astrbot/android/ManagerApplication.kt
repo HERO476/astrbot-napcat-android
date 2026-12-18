@@ -9,6 +9,7 @@ class ManagerApplication : Application(), Application.ActivityLifecycleCallbacks
     override fun onCreate() {
         super.onCreate()
         AppText.initialize(this)
+        runCatching { io.astrbot.android.runtime.CompanionUpdateRuntime.initialize(this) }
         registerActivityLifecycleCallbacks(this)
     }
 

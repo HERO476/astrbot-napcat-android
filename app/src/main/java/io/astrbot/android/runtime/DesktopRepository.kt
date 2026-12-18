@@ -74,7 +74,7 @@ class DesktopRepository(private val context: Context) {
 
     fun prepareAssets() {
         directory.mkdirs(); Os.chmod(directory.path, 448)
-        for (name in listOf("sources.json", "install.py", "desktop.sh", "qq.sh", "lan.sh", "processes.py", "guest_compat.c", "proc_locks.py", "guest-compat")) {
+        for (name in listOf("sources.json", "install.py", "desktop.sh", "qq.sh", "lan.sh", "processes.py", "window_focus.py", "guest_compat.c", "proc_locks.py", "guest-compat")) {
             val contents = context.assets.open("runtime/desktop/$name").use { it.readBytes() }
             val target = File(directory, name)
             if (!target.isFile || !target.readBytes().contentEquals(contents)) {

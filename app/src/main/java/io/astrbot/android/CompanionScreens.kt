@@ -34,6 +34,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.ServiceId
 import io.astrbot.android.runtime.*
@@ -62,7 +63,7 @@ internal fun permissionUnknownSources(context: Context): Boolean = runCatching {
     context.packageManager.canRequestPackageInstalls()
 }.getOrDefault(false)
 
-private fun toast(context: Context, message: String) {
+internal fun toast(context: Context, message: String) {
     runCatching { Toast.makeText(context, message.take(180), Toast.LENGTH_SHORT).show() }
 }
 
@@ -630,6 +631,12 @@ internal fun QqScreen(
                 napcat.starting -> "启动中…"
                 else -> "已停止"
             }, napcat.running)
+            StatusLine("noVNC 二维码桌面", when {
+                !desktop.running -> "桌面未运行"
+                desktop.webUiReady -> "已就绪（Xvfb + x11vnc 5920 + noVNC 6081）"
+                desktop.vncReady -> "x11vnc 已监听，等待 noVNC"
+                else -> "桌面启动中（Xvfb/x11vnc/noVNC）"
+            }, desktop.webUiReady)
             StatusLine("QQ 登录", when {
                 !account.isNullOrBlank() -> "已登录 · $account"
                 napcat.running -> "等待扫码登录"
@@ -1269,6 +1276,7 @@ internal fun SettingsScreen(
     manager: io.astrbot.android.runtime.ManagerState,
     provider: ProviderSnapshot,
     persona: CompanionPersonaSnapshot,
+    updateState: CompanionUpdateUiState,
     layout: CompanionWidthClass,
     section: String?,
     onSection: (String?) -> Unit,
@@ -1289,7 +1297,7 @@ internal fun SettingsScreen(
                 Modifier.weight(0.36f).fillMaxHeight().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                SettingsMenuList(active, provider, persona, notificationOk, batteryOk, onSection, onNavigate)
+                SettingsMenuList(active, provider, persona, updateState, notificationOk, batteryOk, onSection, onNavigate)
                 ManagerActionButton("返回首页", { onNavigate(CompanionScreen.HOME) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
             }
             Box(Modifier.weight(0.64f).fillMaxHeight()) {
@@ -1318,7 +1326,7 @@ internal fun SettingsScreen(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        SettingsMenuList(null, provider, persona, notificationOk, batteryOk, onSection, onNavigate)
+        SettingsMenuList(null, provider, persona, updateState, notificationOk, batteryOk, onSection, onNavigate)
         ManagerActionButton("返回首页", { onNavigate(CompanionScreen.HOME) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
     }
 }
@@ -1328,6 +1336,7 @@ private fun SettingsMenuList(
     active: String?,
     provider: ProviderSnapshot,
     persona: CompanionPersonaSnapshot,
+    updateState: CompanionUpdateUiState,
     notificationOk: Boolean,
     batteryOk: Boolean,
     onSection: (String?) -> Unit,
@@ -1347,9 +1356,17 @@ private fun SettingsMenuList(
             "通知${if (notificationOk) "已授权" else "未授权"} · 电池优化${if (batteryOk) "已忽略" else "未忽略"}", active) {
             onNavigate(CompanionScreen.PERMISSIONS)
         }
-        SettingsMenuRow("更新", R.drawable.ic_update, "当前 v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）· 检查 GitHub Release", active) {
-            onNavigate(CompanionScreen.UPDATE)
-        }
+        SettingsMenuRow(
+            if (updateState.hasUpdate) "● 检查更新 · 发现新版本" else "检查更新",
+            R.drawable.ic_update,
+            buildString {
+                append("当前 v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）")
+                if (updateState.hasUpdate) append(" · 新版本 ${versionLabel(updateState.result?.latestVersion)}，点击查看/打开发布页")
+                else if (updateState.lastCheckedAtMillis > 0L) append(" · 上次检查 ${formatUpdateTime(updateState.lastCheckedAtMillis)}")
+                append(" · 每天自动检查默认开启")
+            },
+            active,
+        ) { onNavigate(CompanionScreen.UPDATE) }
         SettingsMenuRow("数据", R.drawable.ic_backup, "导出/导入备份、清理日志与缓存", active) { onSection("数据") }
         SettingsMenuRow("关于/许可证", R.drawable.ic_document, "伴星版本、MIT/LICENSE 与第三方声明", active, divider = false) { onSection("关于/许可证") }
     }
@@ -1574,57 +1591,64 @@ private fun AboutSettings(context: Context) {
 @Composable
 internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onMessage: (String) -> Unit) {
     val scope = rememberCoroutineScope()
-    var checking by remember { mutableStateOf(false) }
+    val state by CompanionUpdateRuntime.state.collectAsStateWithLifecycle()
     var tokenConfigured by remember { mutableStateOf(repo.tokenConfigured()) }
     var showTokenDialog by rememberSaveable { mutableStateOf(false) }
     var tokenInput by rememberSaveable { mutableStateOf("") }
-    var result by remember { mutableStateOf<CompanionUpdateResult?>(null) }
+    val result = state.result
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ManagerSection("当前版本") {
+        ManagerSection("当前版本与自动检查") {
             StatusLine("伴星", "v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）", null)
-            StatusLine("GitHub Token", if (tokenConfigured) "已配置（Keystore 加密）" else "未配置", tokenConfigured)
-            Text("当前仓库为私有；无 Token 时不会匿名请求 API，将直接提供打开发布页。Token 仅用 Android Keystore 加密保存在本机，不写入日志。应用不会静默下载或安装更新。",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ManagerActionButton(if (tokenConfigured) "更新 Token" else "填写 Token", { showTokenDialog = true },
-                    Modifier.weight(1f), ActionTone.NEUTRAL)
-                if (tokenConfigured) {
-                    ManagerActionButton("清除 Token", {
-                        repo.clearToken()
-                        tokenConfigured = false
-                        result = null
-                        onMessage("已清除 GitHub Token")
-                    }, Modifier.weight(1f), ActionTone.STOP)
+            StatusLine("检查状态", when {
+                state.checking -> "正在检查更新…"
+                result == null -> "尚未检查"
+                result.state == "error" -> "上次检查失败"
+                result.hasUpdate -> "发现新版本 ${versionLabel(result.latestVersion)}"
+                else -> "已是最新版本"
+            }, result?.hasUpdate == true)
+            StatusLine("上次检查时间", formatUpdateTime(state.lastCheckedAtMillis), null)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("每天自动检查更新", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("默认开启；启动时后台检查，24 小时内最多自动检查一次，不阻塞界面、不重复弹窗。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                Switch(
+                    checked = state.autoCheckEnabled,
+                    onCheckedChange = { enabled ->
+                        CompanionUpdateRuntime.setAutoCheckEnabled(context, enabled)
+                        onMessage(if (enabled) "已开启每天自动检查更新" else "已关闭每天自动检查更新")
+                    },
+                )
             }
-            ManagerActionButton(if (checking) "检查中…" else "检查更新", {
+            if (state.checking) LinearProgressIndicator(Modifier.fillMaxWidth())
+            ManagerActionButton(if (state.checking) "检查中…" else "立即检查更新", {
                 scope.launch {
-                    checking = true
-                    result = repo.check()
-                    checking = false
+                    val checked = CompanionUpdateRuntime.manualCheck(context)
+                    onMessage(checked.message)
                 }
-            }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !checking)
-            if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !state.checking)
             ManagerActionButton("打开发布页", {
-                runCatching {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(result?.releaseUrl?.ifBlank { null } ?: repo.releasePageUrl())))
-                }.onFailure { toast(context, "无法打开浏览器") }
-            }, Modifier.fillMaxWidth(), ActionTone.ACCENT)
+                if (!CompanionUpdateRuntime.openReleasePage(context, result?.releaseUrl)) toast(context, "无法打开浏览器")
+            }, Modifier.fillMaxWidth(), if (result?.hasUpdate == true) ActionTone.ACCENT else ActionTone.NEUTRAL)
+            Text("手动检查始终可用；不会静默下载或安装更新，发现新版本后仅展示说明并打开发布页。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         result?.let { r ->
             ManagerSection("检查结果") {
                 StatusLine("状态", when (r.state) {
                     "update_available" -> "发现新版本"
                     "up_to_date" -> "已是最新"
-                    "need_token" -> "需要 Token / 打开发布页"
                     else -> "检查失败"
                 }, r.state == "up_to_date" || r.state == "update_available")
-                r.latestVersion?.let { StatusLine("最新版本", it, null) }
+                r.latestVersion?.let { StatusLine("最新版本", versionLabel(it), null) }
                 r.latestName?.let { StatusLine("Release 名称", it, null) }
+                r.checkedAtMillis.takeIf { it > 0L }?.let { StatusLine("结果时间", formatUpdateTime(it), null) }
+                if (r.rateLimited) StatusLine("限流", "GitHub API 已限流，请稍后重试或填写 Token 提高限额", false)
                 Text(r.message, style = MaterialTheme.typography.bodyMedium,
                     color = if (r.state == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
                 r.notes?.takeIf { it.isNotBlank() }?.let { notes ->
@@ -1634,8 +1658,26 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                Text("检测到更新后仅显示说明与发布页，不假装可以静默安装；请在发布页确认版本与签名后手动下载安装。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (r.hasUpdate) {
+                    Text("点击上方「打开发布页」查看并手动下载新版本；应用不会假装可以静默安装。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        ManagerSection("GitHub Token（可选）") {
+            StatusLine("Token 状态", if (tokenConfigured) "已配置（Keystore 加密）" else "未配置（公开仓库可匿名检查）", tokenConfigured)
+            Text("当前发布仓库公开，无需 Token 即可匿名检查；Token 仅在需要访问私有 Release 或提高 GitHub API 限额时填写。Token 使用 Android Keystore AES-GCM 加密保存在本机，不写入日志。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                ManagerActionButton(if (tokenConfigured) "更新 Token" else "填写 Token（可选）", { showTokenDialog = true },
+                    Modifier.weight(1f), ActionTone.NEUTRAL)
+                if (tokenConfigured) {
+                    ManagerActionButton("清除 Token", {
+                        repo.clearToken()
+                        tokenConfigured = false
+                        onMessage("已清除 GitHub Token（后续将匿名检查）")
+                    }, Modifier.weight(1f), ActionTone.STOP)
+                }
             }
         }
     }
@@ -1644,10 +1686,10 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
         AlertDialog(
             modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
             onDismissRequest = { if (!working) showTokenDialog = false },
-            title = { Text("设置 GitHub Token") },
+            title = { Text("设置 GitHub Token（可选）") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Token 使用 Android Keystore AES-GCM 加密存储，只用于读取私有仓库 Release 信息。",
+                    Text("Token 使用 Android Keystore AES-GCM 加密存储，仅用于访问私有 Release 或提高 API 限额；公开仓库不填也能检查更新。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedTextField(tokenInput, { tokenInput = it }, label = { Text("GitHub Personal Access Token") }, singleLine = true,
                         visualTransformation = PasswordVisualTransformation())
