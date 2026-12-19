@@ -6,6 +6,7 @@ import io.astrbot.android.LocalizedStateException
 import io.astrbot.android.R
 import io.astrbot.android.checkLocalized
 import io.astrbot.android.core.CancellableStartGate
+import io.astrbot.android.core.QqWindowMatcher
 import io.astrbot.android.core.SecretRedactor
 import io.astrbot.android.userFacingMessage
 import kotlinx.coroutines.*
@@ -20,6 +21,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 enum class NapCatStartStep { PREPARING, WAITING_DISPLAY, LAUNCHING, WAITING_LOGIN_WINDOW, WAITING_RENDER, COMMITTING }
+
+enum class NapCatStartMode { HEADLESS_NAPCAT, DIRECT_QQ }
 
 internal fun napCatStartStepText(step: NapCatStartStep?): String = AppText.get(when (step) {
     NapCatStartStep.PREPARING -> R.string.napcat_start_step_preparing
@@ -40,6 +43,10 @@ data class NapCatState(
     val startStep: NapCatStartStep? = null,
     val startStartedAtMillis: Long = 0L,
     val lastStartDurationMs: Long = 0L,
+    val lastStartAtMillis: Long = 0L,
+    val qrCodeReady: Boolean = false,
+    val webUiListening: Boolean = false,
+    val recentLog: List<String> = emptyList(),
 )
 object NapCatStore { val state = MutableStateFlow(NapCatState()) }
 
@@ -58,9 +65,22 @@ internal interface NapCatProcessHandle {
 internal interface NapCatEnvironment {
     val graceMs: Long get() = 3_000L
     val startTotalTimeoutMs: Long get() = 120_000L
+    val startMode: NapCatStartMode get() = NapCatStartMode.DIRECT_QQ
     fun stepLabel(step: NapCatStartStep): String = step.name
     fun startTimeoutMessage(seconds: Long, step: NapCatStartStep): String = "QQ startup timed out after ${seconds}s at ${step.name}"
     fun windowTimeoutMessage(step: NapCatStartStep): String = "QQ window did not become ready at ${step.name}"
+    fun processExitedMessage(step: NapCatStartStep, exitCode: Int, tail: List<String>): String =
+        "QQ/NapCat exited (code $exitCode) during ${step.name}" + if (tail.isNotEmpty()) ": ${tail.last()}" else ""
+    /** NapCat.Shell is headless: readiness is QR generation / WebUI / OneBot, not an X11 window. */
+    fun napCatQrCodePresent(): Boolean = false
+    fun napCatQrCodeModifiedAt(): Long = 0L
+    fun napCatQrCodeAvailable(sinceMillis: Long): Boolean {
+        val modified = napCatQrCodeModifiedAt()
+        return napCatQrCodePresent() && (modified <= 0L || modified > sinceMillis)
+    }
+    fun clearQrCode() = Unit
+    fun napCatHeadlessReady(): Boolean = false
+    fun launchCommandDescription(): String = ""
     fun prepareAssets()
     fun reconcileInjection()
     fun configuration(): NapCatConfiguration
@@ -92,6 +112,9 @@ private class DefaultNapCatEnvironment(private val context: Context) : NapCatEnv
     private val repository = NapCatRepository(context)
     private val desktop = DesktopRepository(context)
     private val runtime = BootstrapRuntime(context)
+    private val guestEnv = arrayOf("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority")
+
+    override val startMode: NapCatStartMode = NapCatStartMode.HEADLESS_NAPCAT
 
     override fun prepareAssets() = repository.prepareAssets()
     override fun reconcileInjection() = repository.reconcileInjection()
@@ -101,42 +124,79 @@ private class DefaultNapCatEnvironment(private val context: Context) : NapCatEnv
     }.getOrDefault(false)
 
     override suspend fun displayProbe(): Boolean = runCatching {
-        runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
-            "/usr/bin/xdpyinfo", "-display", ":20", timeoutSeconds = 5).exitCode == 0
+        runtime.execute(*guestEnv, "/usr/bin/xdpyinfo", "-display", ":20", timeoutSeconds = 5).exitCode == 0
     }.getOrDefault(false)
 
     override fun desktopReady(): Boolean = DesktopStore.state.value.webUiReady
 
+    override fun napCatQrCodePresent(): Boolean = repository.qrCodeAvailable()
+
+    override fun napCatQrCodeModifiedAt(): Long = repository.qrCodeModifiedAt()
+
+    override fun napCatQrCodeAvailable(sinceMillis: Long): Boolean = repository.qrCodeAvailable(sinceMillis)
+
+    override fun clearQrCode() { runCatching { repository.clearQrCode() } }
+
+    override fun napCatHeadlessReady(): Boolean =
+        portListening(NapCatRepository.WEBUI_PORT) || portListening(NapCatRepository.ONEBOT_PORT)
+
+    override fun launchCommandDescription(): String =
+        "DISPLAY=:20 XAUTHORITY=${DesktopRepository.GUEST}/Xauthority NAPCAT_WORKDIR=${NapCatRepository.GUEST}/program " +
+            "NAPCAT_DISABLE_MULTI_PROCESS=1 NAPCAT_DISABLE_PIPE=1 /bin/bash ${NapCatRepository.GUEST}/napcat.sh " +
+            "(QQ ${DesktopRepository.GUEST}/qq/opt/QQ/qq)"
+
+    override fun processExitedMessage(step: NapCatStartStep, exitCode: Int, tail: List<String>): String =
+        AppText.get(R.string.napcat_process_exited_step, stepLabel(step), exitCode,
+            tail.lastOrNull()?.takeIf { it.isNotBlank() }?.let { "：$it" }.orEmpty())
+
+    private fun portListening(port: Int): Boolean = runCatching {
+        java.net.Socket().use { it.connect(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 300); true }
+    }.getOrDefault(false)
+
     override suspend fun windowCandidates(): List<NapCatWindow> {
-        val tree = runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
-            "/usr/bin/xwininfo", "-root", "-tree", timeoutSeconds = 5)
+        val ps = runCatching {
+            runtime.execute("/bin/sh", "-lc", "ps -eo pid=,ppid=,args= 2>/dev/null || true", timeoutSeconds = 5)
+        }.getOrNull()
+        val qqPids = QqWindowMatcher.qqProcessIds(ps?.output.orEmpty())
+        val tree = runtime.execute(*guestEnv, "/usr/bin/xwininfo", "-root", "-tree", timeoutSeconds = 5)
         if (tree.exitCode != 0) return emptyList()
-        val geometry = Regex("""(0x[0-9a-fA-F]+)\s+"([^"]*)"[^\n]*?\s(\d+)x(\d+)\+(-?\d+)\+(-?\d+)""")
+        val parsed = QqWindowMatcher.parseTree(tree.output).filter { it.width >= 120 && it.height >= 120 }
         val result = mutableListOf<NapCatWindow>()
-        for (line in tree.output.lineSequence()) {
-            if (!line.contains("qq", ignoreCase = true)) continue
-            val match = geometry.find(line) ?: continue
-            val id = match.groupValues[1]
-            val title = match.groupValues[2]
-            val width = match.groupValues[3].toIntOrNull() ?: 0
-            val height = match.groupValues[4].toIntOrNull() ?: 0
-            if (width < 120 || height < 120) continue
-            val info = runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
-                "/usr/bin/xwininfo", "-id", id, timeoutSeconds = 5)
-            val viewable = info.exitCode == 0 && info.output.contains("Map State: IsViewable")
-            result.add(NapCatWindow(id, width, height, viewable, title))
+        for (window in parsed.take(32)) {
+            val properties = runCatching {
+                runtime.execute(*guestEnv, "/usr/bin/xprop", "-id", window.id,
+                    "WM_CLASS", "_NET_WM_PID", "WM_NAME", "_NET_WM_NAME", timeoutSeconds = 4)
+            }.getOrNull()
+            val props = if (properties?.exitCode == 0) QqWindowMatcher.parseXprop(properties.output) else emptyMap()
+            val pid = QqWindowMatcher.windowPid(props)
+            val title = props["_NET_WM_NAME"]?.trim('"') ?: props["WM_NAME"]?.trim('"') ?: window.title
+            val className = props["WM_CLASS"] ?: window.className
+            val enriched = window.copy(title = title, className = className)
+            if (!QqWindowMatcher.matches(enriched, pid, qqPids)) continue
+            val info = runtime.execute(*guestEnv, "/usr/bin/xwininfo", "-id", window.id, timeoutSeconds = 5)
+            val viewable = info.exitCode == 0 && QqWindowMatcher.isViewable(info.output)
+            result.add(NapCatWindow(window.id, window.width, window.height, viewable, title))
         }
         return result.distinctBy { it.id }
     }
 
     override suspend fun focusWindow(id: String): Boolean {
         desktop.prepareAssets()
-        val result = runCatching {
-            runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
-                "/usr/bin/python3", "${DesktopRepository.GUEST}/window_focus.py", id, timeoutSeconds = 8)
-        }.getOrNull()
-        val ok = result?.exitCode == 0
-        repositoryLogger().append("[QQ] focus window $id: ${if (ok) "ok" else "failed"} ${result?.output?.trim()?.take(160).orEmpty()}")
+        val focus: suspend () -> Pair<Boolean, String> = {
+            val result = runCatching {
+                runtime.execute(*guestEnv, "/usr/bin/python3", "${DesktopRepository.GUEST}/window_focus.py", id, timeoutSeconds = 8)
+            }.getOrNull()
+            val ok = result?.exitCode == 0
+            ok to result?.output?.trim()?.take(160).orEmpty()
+        }
+        var (ok, output) = focus()
+        if (!ok) {
+            delay(250)
+            val retry = focus()
+            ok = retry.first
+            output = retry.second
+        }
+        repositoryLogger().append("[QQ] focus window $id: ${if (ok) "ok" else "failed"} $output")
         return ok
     }
 
@@ -205,14 +265,20 @@ class NapCatEngine internal constructor(
         startGate.run { session -> startManaged(session) }
     }
 
+    private class ProcessExited(val step: NapCatStartStep, val exitCode: Int) : Exception()
+
     private suspend fun startManaged(session: CancellableStartGate.Session) {
         var committed = false
         var owned: Owned? = null
+        var drainJob: Job? = null
         val startedAtWall = System.currentTimeMillis()
         val startedAtNanos = System.nanoTime()
         val totalTimeoutMs = env.startTotalTimeoutMs.coerceAtLeast(1L)
         val deadlineNanos = startedAtNanos + totalTimeoutMs * 1_000_000L
         var currentStep = NapCatStartStep.PREPARING
+        runCatching { env.clearQrCode() }
+        NapCatStore.state.update { it.copy(qrCodeReady = false, webUiListening = false, recentLog = emptyList(),
+            lastStartAtMillis = startedAtWall, onlineUin = null) }
         try {
             ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
             env.prepareAssets()
@@ -239,15 +305,30 @@ class NapCatEngine internal constructor(
             awaitDisplay(session, deadlineNanos, startedAtNanos)
             currentStep = NapCatStartStep.LAUNCHING
             beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
+            logLine("[QQ] launch command: ${env.launchCommandDescription()}")
             val launched = launch()
             owned = launched
             activeOwned.set(launched)
+            // Drain stdout/stderr immediately: NapCat/QQ can log during startup and the pipe is
+            // bounded; waiting for window detection before reading can block the process.
+            drainJob = scope.launch(Dispatchers.IO) {
+                runCatching {
+                    launched.process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line -> logLine("[QQ] $line") }
+                    }
+                }
+            }
             ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
             currentStep = NapCatStartStep.WAITING_LOGIN_WINDOW
             beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
-            // A live launcher alone does not mean the login/QR window is mapped.
-            val window = awaitLoginWindow(session, launched, deadlineNanos, startedAtNanos)
-            env.log("[QQ] login window mapped: ${window.id} ${window.width}x${window.height} \"${window.title}\"")
+            if (env.startMode == NapCatStartMode.HEADLESS_NAPCAT) {
+                // NapCat.Shell is headless (no QQ GUI window); wait for a fresh QR or service readiness.
+                awaitHeadlessReady(session, launched, deadlineNanos, startedAtNanos, startedAtWall)
+            } else {
+                // Plain-QQ fallback: a live launcher alone does not mean the login window is mapped.
+                val window = awaitLoginWindow(session, launched, deadlineNanos, startedAtNanos)
+                logLine("[QQ] login window mapped: ${window.id} ${window.width}x${window.height} \"${window.title}\"")
+            }
             currentStep = NapCatStartStep.WAITING_RENDER
             beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
             delayGrace(session, launched, deadlineNanos, startedAtNanos)
@@ -260,30 +341,43 @@ class NapCatEngine internal constructor(
                     committed = true
                     val elapsed = (System.currentTimeMillis() - startedAtWall).coerceAtLeast(0L)
                     NapCatStore.state.update { it.copy(running = true, starting = false, error = null,
-                        oneBotListening = false, startStep = null, startStartedAtMillis = 0L, lastStartDurationMs = elapsed) }
+                        oneBotListening = it.oneBotListening, onlineUin = null, startStep = null, startStartedAtMillis = 0L,
+                        lastStartDurationMs = elapsed, lastStartAtMillis = startedAtWall,
+                        qrCodeReady = env.napCatQrCodeAvailable(startedAtWall), webUiListening = env.napCatHeadlessReady()) }
                     true
                 }
             }
             if (!committedHere) throw CancellationException("Start cancelled")
             activeOwned.set(null)
-            val outputJob = scope.launch(Dispatchers.IO) {
-                runCatching { launched.process.inputStream.bufferedReader().useLines { lines -> lines.forEach { line ->
-                    env.log("[QQ] ${SecretRedactor.redact(line)}")
-                } } }
+            synchronized(control) {
+                if (process === launched) output = drainJob else drainJob?.cancel()
             }
-            synchronized(control) { if (process === launched) output = outputJob else outputJob.cancel() }
-            val monitorJob = scope.launch(Dispatchers.IO) { monitorLoop(launched) }
+            val monitorJob = scope.launch(Dispatchers.IO) { monitorLoop(launched, startedAtWall) }
             synchronized(control) { if (process === launched) monitor = monitorJob else monitorJob.cancel() }
             refresh()
         } catch (failure: Throwable) {
             if (!committed) {
+                // Consume stdout/stderr before terminate()/closeStream() so buffered tail lines are kept.
+                withContext(NonCancellable) {
+                    withTimeoutOrNull(DRAIN_WAIT_MS) { drainJob?.join() }
+                }
                 val pending = activeOwned.get() ?: owned
                 val error = when (failure) {
+                    is ProcessExited -> {
+                        val tail = NapCatStore.state.value.recentLog.takeLast(ERROR_TAIL_LINES)
+                        logLine("[QQ] process exited at ${env.stepLabel(failure.step)} code=${failure.exitCode}")
+                        env.processExitedMessage(failure.step, failure.exitCode, tail)
+                    }
                     // A watchdog timeout may already have written the timeout reason/step; preserve it.
                     is CancellationException -> NapCatStore.state.value.error
                     else -> failure.userFacingMessage() ?: env.startTimeoutMessage((totalTimeoutMs / 1000).coerceAtLeast(1), currentStep)
                 }
                 cleanupFailedStart(pending, error, startedAtWall)
+                withContext(NonCancellable) {
+                    if (pending != null) withTimeoutOrNull(DRAIN_WAIT_MS) { drainJob?.join() }
+                    drainJob?.cancel()
+                }
+                if (failure is ProcessExited) throw LocalizedStateException(error ?: AppText.get(R.string.napcat_operation_failed))
             }
             throw failure
         } finally {
@@ -295,6 +389,19 @@ class NapCatEngine internal constructor(
                 }
             }
         }
+    }
+
+    private fun logLine(line: String) {
+        val redacted = SecretRedactor.redact(line)
+        env.log(redacted)
+        NapCatStore.state.update { state ->
+            state.copy(recentLog = (state.recentLog + redacted).takeLast(RECENT_LOG_LINES))
+        }
+    }
+
+    private fun processExited(owned: Owned, step: NapCatStartStep): Nothing {
+        val code = runCatching { owned.process.exitValue() }.getOrDefault(-1)
+        throw ProcessExited(step, code)
     }
 
     private suspend fun ensureStartActive(
@@ -336,7 +443,7 @@ class NapCatEngine internal constructor(
     private fun startTimeout(step: NapCatStartStep, startedAtNanos: Long): LocalizedStateException {
         val elapsedMs = ((System.nanoTime() - startedAtNanos) / 1_000_000L).coerceAtLeast(0L)
         val seconds = (elapsedMs / 1000L).coerceAtLeast(1L)
-        env.log("[QQ] start timeout step=${env.stepLabel(step)} after ${elapsedMs}ms")
+        logLine("[QQ] start timeout step=${env.stepLabel(step)} after ${elapsedMs}ms")
         return LocalizedStateException(env.startTimeoutMessage(seconds, step))
     }
 
@@ -357,6 +464,34 @@ class NapCatEngine internal constructor(
         if (ready != true) throw startTimeout(NapCatStartStep.WAITING_DISPLAY, startedAtNanos)
     }
 
+    /** NapCat.Shell (headless) is ready once it produced a QR or opened its WebUI/OneBot port. */
+    private suspend fun awaitHeadlessReady(
+        session: CancellableStartGate.Session,
+        owned: Owned,
+        deadlineNanos: Long,
+        startedAtNanos: Long,
+        startedAtWall: Long,
+    ) {
+        val budget = minOf(WINDOW_WAIT_MS, remainingMs(deadlineNanos))
+        if (budget <= 0L) throw startTimeout(NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
+        val ready = withTimeoutOrNull(budget) {
+            while (owned.process.isAlive) {
+                ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
+                if (env.napCatQrCodeAvailable(startedAtWall) || env.napCatHeadlessReady()) return@withTimeoutOrNull true
+                ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
+                delay(400)
+            }
+            false
+        }
+        session.ensureActive()
+        currentCoroutineContext().ensureActive()
+        if (!owned.process.isAlive) processExited(owned, NapCatStartStep.WAITING_LOGIN_WINDOW)
+        if (ready != true) throw startTimeout(NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
+        logLine("[QQ] NapCat headless ready: qr=${env.napCatQrCodeAvailable(startedAtWall)} " +
+            "mtime=${env.napCatQrCodeModifiedAt()} since=$startedAtWall service=${env.napCatHeadlessReady()} " +
+            "last=${NapCatStore.state.value.recentLog.lastOrNull()?.take(160).orEmpty()}")
+    }
+
     private suspend fun awaitLoginWindow(
         session: CancellableStartGate.Session,
         owned: Owned,
@@ -366,11 +501,16 @@ class NapCatEngine internal constructor(
         var focusedOnce = false
         var lastFocusSuccessAt = 0L
         var lastFocusAttemptAt = 0L
+        var loggedSlowProbe = false
         val budget = minOf(WINDOW_WAIT_MS, remainingMs(deadlineNanos))
         if (budget <= 0L) throw startTimeout(NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
         val window = withTimeoutOrNull(budget) {
             while (owned.process.isAlive) {
                 ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
+                if (!loggedSlowProbe && (System.nanoTime() - startedAtNanos) / 1_000_000L >= WINDOW_RETRY_LOG_MS) {
+                    loggedSlowProbe = true
+                    logLine("[QQ] 60s without visible QQ window; retrying PID/WM_CLASS window detection and focus")
+                }
                 val windows = env.windowCandidates()
                 ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
                 val visible = windows.firstOrNull { it.viewable }
@@ -397,7 +537,7 @@ class NapCatEngine internal constructor(
         session.ensureActive()
         currentCoroutineContext().ensureActive()
         if (window == null) {
-            if (!owned.process.isAlive) throw LocalizedStateException(env.windowTimeoutMessage(NapCatStartStep.WAITING_LOGIN_WINDOW))
+            if (!owned.process.isAlive) processExited(owned, NapCatStartStep.WAITING_LOGIN_WINDOW)
             throw startTimeout(NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
         }
         return window
@@ -418,21 +558,23 @@ class NapCatEngine internal constructor(
             ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_RENDER, startedAtNanos)
         }
         if (!owned.process.isAlive) {
-            throw LocalizedStateException(env.windowTimeoutMessage(NapCatStartStep.WAITING_RENDER))
+            processExited(owned, NapCatStartStep.WAITING_RENDER)
         }
     }
 
-    private suspend fun monitorLoop(owned: Owned) {
+    private suspend fun monitorLoop(owned: Owned, startedAtWall: Long) {
         var tick = 0
         while (currentCoroutineContext().isActive) {
             val alive = synchronized(control) { process === owned && owned.process.isAlive }
             if (!alive) break
             val probe = runCatching { env.probe(queryLogin = tick % 3 == 0) }.getOrNull()
+            val qrReady = runCatching { env.napCatQrCodeAvailable(startedAtWall) }.getOrDefault(false)
+            val serviceReady = runCatching { env.napCatHeadlessReady() }.getOrDefault(false)
             if (probe != null) {
                 synchronized(control) {
                     if (process === owned) NapCatStore.state.update {
                         it.copy(oneBotListening = probe.oneBotListening, astrBotListening = probe.astrBotListening,
-                            onlineUin = probe.onlineUin ?: it.onlineUin)
+                            onlineUin = probe.onlineUin ?: it.onlineUin, qrCodeReady = qrReady, webUiListening = serviceReady)
                     }
                 }
             }
@@ -449,17 +591,26 @@ class NapCatEngine internal constructor(
         }
         if (!cleanup) return
         val code = runCatching { owned.process.exitValue() }.getOrDefault(-1)
-        env.log("[QQ] launcher exited: $code")
+        logLine("[QQ] launcher exited: $code")
         runCatching { previousOutput?.cancelAndJoin() }
+        runCatching { env.clearQrCode() }
         recoverBounded(owned.session, all = false, budgetMs = RECOVER_BUDGET_MS)
         synchronized(control) {
-            if (process == null) NapCatStore.state.update { state -> state.copy(running = false, oneBotListening = false,
-                starting = false, startStep = null, startStartedAtMillis = 0L, error = AppText.get(R.string.napcat_exited, code)) }
+            if (process == null) {
+                val exitMessage = runCatching { AppText.get(R.string.napcat_exited, code) }.getOrDefault("QQ exited: $code")
+                NapCatStore.state.update { state -> state.copy(running = false, oneBotListening = false,
+                    onlineUin = null, starting = false, startStep = null, startStartedAtMillis = 0L, qrCodeReady = false,
+                    webUiListening = false, error = exitMessage) }
+            }
         }
     }
 
     /** User-triggered retry from the QR page: raise/map/focus the QQ login window if present. */
     suspend fun focusLoginWindow(): Boolean = withContext(Dispatchers.IO) {
+        if (env.startMode == NapCatStartMode.HEADLESS_NAPCAT) {
+            val since = NapCatStore.state.value.lastStartAtMillis
+            return@withContext env.napCatQrCodeAvailable(since) || env.napCatHeadlessReady()
+        }
         val windows = env.windowCandidates()
         val candidate = windows.firstOrNull { it.viewable } ?: windows.maxByOrNull { it.width * it.height } ?: return@withContext false
         env.focusWindow(candidate.id)
@@ -489,10 +640,11 @@ class NapCatEngine internal constructor(
         NapCatStore.state.update {
             // Never clear a timeout/error written by the watchdog while cleanup is converging.
             val finalError = error ?: it.error
-            it.copy(starting = false, running = false, oneBotListening = false, error = finalError,
-                startStep = null, startStartedAtMillis = 0L,
+            it.copy(starting = false, running = false, oneBotListening = false, onlineUin = null, error = finalError,
+                startStep = null, startStartedAtMillis = 0L, qrCodeReady = false, webUiListening = false,
                 lastStartDurationMs = duration ?: it.lastStartDurationMs)
         }
+        runCatching { env.clearQrCode() }
     }
 
     private suspend fun cleanupOwned(owned: Owned) {
@@ -506,6 +658,7 @@ class NapCatEngine internal constructor(
     }
 
     suspend fun stop(): Unit = withContext(NonCancellable + Dispatchers.IO) {
+        runCatching { env.clearQrCode() }
         val begin = System.nanoTime()
         fun elapsedMs() = (System.nanoTime() - begin) / 1_000_000
         val cancelled = startGate.cancel(timeoutMs = GATE_CANCEL_WAIT_MS)
@@ -571,9 +724,10 @@ class NapCatEngine internal constructor(
             val budget = if (cleanAll) RECOVER_BUDGET_MS else minOf(RECOVER_BUDGET_MS, recoverBudgetMs)
             if (owned != null || cleanAll) recoverBounded(owned?.session, all = cleanAll, budgetMs = budget)
         } finally {
+            runCatching { env.clearQrCode() }
             synchronized(control) {
                 if (process == null) NapCatStore.state.update { it.copy(running = false, starting = false, oneBotListening = false,
-                    startStep = null, startStartedAtMillis = 0L) }
+                    onlineUin = null, startStep = null, startStartedAtMillis = 0L, qrCodeReady = false, webUiListening = false) }
             }
         }
     }
@@ -595,5 +749,9 @@ class NapCatEngine internal constructor(
         private const val CLEANUP_BUDGET_MS = 4_000L
         private const val CLEANUP_WAIT_MS = 4_500L
         private const val STOP_TOTAL_BUDGET_MS = 5_000L
+        private const val DRAIN_WAIT_MS = 1_000L
+        private const val RECENT_LOG_LINES = 20
+        private const val ERROR_TAIL_LINES = 3
+        private const val WINDOW_RETRY_LOG_MS = 60_000L
     }
 }

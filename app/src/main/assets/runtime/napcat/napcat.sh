@@ -40,6 +40,13 @@ if ! xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
     exit 1
 fi
 
+# Android PRoot: NapCat's Electron utilityProcess/named-pipe path is unstable; run in-process
+# by default (callers can override these environment values for troubleshooting).
+export NAPCAT_DISABLE_MULTI_PROCESS="${NAPCAT_DISABLE_MULTI_PROCESS:-1}"
+export NAPCAT_DISABLE_PIPE="${NAPCAT_DISABLE_PIPE:-1}"
+export NAPCAT_ENABLE_VERBOSE_LOG="${NAPCAT_ENABLE_VERBOSE_LOG:-0}"
+export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
+
 # A known account restarts straight into the session instead of the QR page.
 uin=""
 if test -s "$napcat_root/qq-number"; then
@@ -51,14 +58,21 @@ if test -n "$uin"; then
 fi
 
 cd "$program"
+printf '[napcat.sh] starting QQ=%s DISPLAY=%s XAUTHORITY=%s NAPCAT_WORKDIR=%s NAPCAT_DISABLE_MULTI_PROCESS=%s NAPCAT_DISABLE_PIPE=%s\n' \
+    "$qq_binary" "$DISPLAY" "$XAUTHORITY" "$program" "$NAPCAT_DISABLE_MULTI_PROCESS" "$NAPCAT_DISABLE_PIPE"
 # Electron under Android PRoot needs the same GPU/workaround flags as the
 # App's own QQ launcher; NapCat loads from resources/app/loadNapCat.js.
+# NapCat.Shell is headless: its QR is written to $program/cache/qrcode.png and served by WebUI 6099.
 exec env HOME="$napcat_root/qq-home" \
     XDG_CONFIG_HOME="$napcat_root/qq-home/.config" \
     XDG_DATA_HOME="$napcat_root/qq-home/.local/share" \
     XDG_CACHE_HOME="$napcat_root/qq-home/.cache" \
     XDG_RUNTIME_DIR="$napcat_root/qq-runtime" \
     NAPCAT_WORKDIR="$program" \
+    NAPCAT_DISABLE_MULTI_PROCESS="$NAPCAT_DISABLE_MULTI_PROCESS" \
+    NAPCAT_DISABLE_PIPE="$NAPCAT_DISABLE_PIPE" \
+    NAPCAT_ENABLE_VERBOSE_LOG="$NAPCAT_ENABLE_VERBOSE_LOG" \
+    LIBGL_ALWAYS_SOFTWARE="$LIBGL_ALWAYS_SOFTWARE" \
     LANG=C.UTF-8 \
     dbus-run-session -- "$compat" -- "$qq_binary" \
     --no-sandbox --disable-gpu --disable-dev-shm-usage --in-process-gpu \

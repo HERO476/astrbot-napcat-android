@@ -124,10 +124,11 @@
     <string name="napcat_start_step_preparing">准备启动 Linux QQ 与 NapCat</string>
     <string name="napcat_start_step_display">等待桌面显示（Xvfb）就绪</string>
     <string name="napcat_start_step_launch">启动 Linux QQ 进程</string>
-    <string name="napcat_start_step_window">等待 QQ 登录窗口 / 二维码</string>
-    <string name="napcat_start_step_render">等待二维码画面渲染</string>
+    <string name="napcat_start_step_window">等待 NapCat 生成登录二维码 / 服务就绪</string>
+    <string name="napcat_start_step_render">确认二维码 / 进程稳定</string>
     <string name="napcat_start_step_committing">完成启动</string>
     <string name="napcat_start_timeout_step">启动超时（%1$d 秒）：卡在「%2$s」。请查看/导出诊断日志后重试。</string>
+    <string name="napcat_process_exited_step">NapCat / QQ 在「%1$s」阶段退出（退出码 %2$d）%3$s。请查看最近日志或导出诊断日志。</string>
     <string name="startup_operation_timeout">启动超时（%1$d 秒）：操作 %2$s 未完成，已终止。请查看/导出诊断日志后重试。</string>
     <string name="startup_operation_timeout_step">启动超时（%1$d 秒）：操作 %2$s 卡在「%3$s」，已终止。请查看/导出诊断日志后重试。</string>
 </resources>

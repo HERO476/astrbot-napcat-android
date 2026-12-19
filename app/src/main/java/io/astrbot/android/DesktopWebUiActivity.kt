@@ -13,6 +13,7 @@ import android.view.ViewGroup
 import android.webkit.*
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -20,10 +21,13 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.astrbot.android.core.LocalEndpoint
 import io.astrbot.android.core.SecretRedactor
+import io.astrbot.android.core.decideQrPanel
+import io.astrbot.android.core.qrPageRelevantError
 import io.astrbot.android.runtime.DesktopRepository
 import io.astrbot.android.runtime.DesktopStore
 import io.astrbot.android.runtime.LogCategory
 import io.astrbot.android.runtime.NapCatRepository
+import io.astrbot.android.runtime.NapCatStartStep
 import io.astrbot.android.runtime.NapCatStore
 import io.astrbot.android.runtime.RuntimeService
 import io.astrbot.android.runtime.RuntimeStore
@@ -42,7 +46,27 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private lateinit var message: TextView
     private lateinit var retry: Button
     private lateinit var logsButton: Button
+    private lateinit var exportButton: Button
+    private lateinit var recoveryLogs: TextView
+    private lateinit var qrPanel: LinearLayout
+    private lateinit var qrImage: ImageView
+    private lateinit var qrStatus: TextView
+    private lateinit var qrLogs: TextView
+    private lateinit var qrViewDesktopButton: Button
+    private lateinit var qrToggleButton: Button
+    private lateinit var toolbarToggle: TextView
     private lateinit var statusText: TextView
+    private var qrImageStamp: Long = -1L
+    private var preferDesktopView = false
+    private var qrEligibleNow = false
+    private val napCatRepo by lazy { NapCatRepository(this) }
+    private val exportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            runCatching { RuntimeService.command(this, "export-diagnostics", sourceUri = uri.toString()) }
+                .onFailure { toast(this, it.message ?: "导出诊断日志失败") }
+            toast(this, "已开始导出诊断日志")
+        }
+    }
     private val endpoint = LocalEndpoint(6081)
     private var pageDeadline: Job? = null
     private var connectDeadline: Job? = null
@@ -86,6 +110,15 @@ class DesktopWebUiActivity : LocalizedActivity() {
         statusText = TextView(this).apply { text = endpoint.origin; textSize = 11f; setTextColor(foreground) }
         heading.addView(statusText)
         toolbar.addView(heading, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        toolbarToggle = TextView(this).apply {
+            textSize = 13f; setTextColor(foreground); gravity = android.view.Gravity.CENTER
+            setPadding(dp(10), dp(8), dp(10), dp(8)); visibility = View.GONE
+            setOnClickListener {
+                preferDesktopView = qrPanel.visibility == View.VISIBLE
+                updateRecovery()
+            }
+        }
+        toolbar.addView(toolbarToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT))
         icon(AppText.get(R.string.ui_refresh), R.drawable.ic_restart) { reload() }
         icon(AppText.get(R.string.ui_close), R.drawable.ic_close) { finish() }
         icon(AppText.get(R.string.ui_more_actions), R.drawable.ic_more) { anchor ->
@@ -95,6 +128,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
                 menu.add(0, 3, 2, "刷新二维码 / 重连 VNC")
                 menu.add(0, 4, 3, "聚焦 QQ 登录窗口")
                 menu.add(0, 5, 4, "查看诊断日志")
+                menu.add(0, 6, 5, "导出诊断日志")
                 setOnMenuItemClickListener {
                     when (it.itemId) {
                         1 -> scale.choose(webView)
@@ -108,6 +142,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
                             }
                         }
                         5 -> showDiagnostics()
+                        6 -> exportDiagnostics()
                     }
                     true
                 }
@@ -203,6 +238,11 @@ class DesktopWebUiActivity : LocalizedActivity() {
         }
         message = TextView(this).apply { setTextColor(foreground); gravity = android.view.Gravity.CENTER; textSize = 15f }
         recovery.addView(message, LinearLayout.LayoutParams(-1, -2))
+        recoveryLogs = TextView(this).apply {
+            setTextColor(foreground); textSize = 11f; typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(0, dp(10), 0, dp(10)); maxLines = 20
+        }
+        recovery.addView(recoveryLogs, LinearLayout.LayoutParams(-1, -2))
         retry = Button(this).apply {
             setOnClickListener { retryAction() }
         }
@@ -212,13 +252,57 @@ class DesktopWebUiActivity : LocalizedActivity() {
             setOnClickListener { showDiagnostics() }
         }
         recovery.addView(logsButton, LinearLayout.LayoutParams(-2, -2))
+        exportButton = Button(this).apply {
+            text = "导出诊断日志"
+            setOnClickListener { exportDiagnostics() }
+        }
+        recovery.addView(exportButton, LinearLayout.LayoutParams(-2, -2))
+        qrToggleButton = Button(this).apply {
+            text = "查看二维码"
+            visibility = View.GONE
+            setOnClickListener { preferDesktopView = false; updateRecovery() }
+        }
+        recovery.addView(qrToggleButton, LinearLayout.LayoutParams(-2, -2))
+        // Headless NapCat.Shell writes its login QR to cache/qrcode.png; show it directly on this page.
+        qrPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER
+            setPadding(dp(20), dp(20), dp(20), dp(20)); setBackgroundColor(background)
+        }
+        qrPanel.addView(TextView(this).apply {
+            text = "QQ 登录二维码"; textSize = 18f; setTextColor(foreground); gravity = android.view.Gravity.CENTER
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }, LinearLayout.LayoutParams(-1, -2))
+        qrImage = ImageView(this).apply {
+            adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(android.graphics.Color.WHITE); setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        qrPanel.addView(qrImage, LinearLayout.LayoutParams(dp(260), dp(260)).apply { topMargin = dp(12) })
+        qrStatus = TextView(this).apply {
+            setTextColor(foreground); gravity = android.view.Gravity.CENTER; textSize = 13f; setPadding(0, dp(10), 0, dp(6))
+        }
+        qrPanel.addView(qrStatus, LinearLayout.LayoutParams(-1, -2))
+        qrLogs = TextView(this).apply {
+            setTextColor(foreground); textSize = 11f; typeface = android.graphics.Typeface.MONOSPACE; maxLines = 20
+        }
+        qrPanel.addView(qrLogs, LinearLayout.LayoutParams(-1, -2))
+        qrViewDesktopButton = Button(this).apply {
+            text = "查看桌面"
+            setOnClickListener { preferDesktopView = true; updateRecovery() }
+        }
+        qrPanel.addView(qrViewDesktopButton, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+        qrPanel.visibility = View.GONE
+        content.addView(qrPanel, FrameLayout.LayoutParams(-1, -1))
         content.addView(recovery, FrameLayout.LayoutParams(-1, -1))
         layout.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
         savedInstanceState?.getBundle("browser")?.let { webView.restoreState(it) }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (recovery.visibility != View.VISIBLE && webView.canGoBack()) webView.goBack() else finish()
+                when {
+                    qrPanel.visibility == View.VISIBLE -> { preferDesktopView = true; updateRecovery() }
+                    recovery.visibility != View.VISIBLE && webView.canGoBack() -> webView.goBack()
+                    else -> finish()
+                }
             }
         })
         lifecycleScope.launch {
@@ -233,7 +317,14 @@ class DesktopWebUiActivity : LocalizedActivity() {
                         updateRecovery()
                     }
                 }
+                launch { RuntimeStore.state.collect { updateRecovery() } }
                 launch { NapCatStore.state.collect { updateRecovery() } }
+                launch {
+                    while (isActive) {
+                        delay(500)
+                        updateRecovery()
+                    }
+                }
             }
         }
         updateRecovery()
@@ -389,8 +480,15 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private fun retryAction() {
         val state = DesktopStore.state.value
         val napcat = NapCatStore.state.value
+        val manager = RuntimeStore.state.value
+        val relevantError = qrPageRelevantError(napcat.error, manager.error, manager.problem?.operation,
+            napcat.running, napcat.onlineUin, state.configuration.installed)
         lifecycleScope.launch {
             when {
+                napcat.starting || napcat.busy -> runCatching { RuntimeService.command(this@DesktopWebUiActivity, "napcat-stop") }
+                relevantError != null && !napcat.running && state.configuration.installed ->
+                    runCatching { RuntimeService.command(this@DesktopWebUiActivity,
+                        if (napcat.configuration.injected) "napcat-restart" else "napcat-oneclick") }
                 !state.running -> runCatching { RuntimeService.command(this@DesktopWebUiActivity, "desktop-start") }
                 state.error != null -> {
                     runCatching { RuntimeService.command(this@DesktopWebUiActivity, "desktop-stop") }
@@ -401,28 +499,73 @@ class DesktopWebUiActivity : LocalizedActivity() {
                     reload()
                 }
                 !napcat.running -> runCatching { RuntimeService.command(this@DesktopWebUiActivity, "napcat-start") }
-                noVncState != "connected" || failure -> {
-                    runCatching { RuntimeService.command(this@DesktopWebUiActivity, "napcat-focus-window") }
-                    reload()
-                }
                 else -> {
-                    runCatching { RuntimeService.command(this@DesktopWebUiActivity, "napcat-focus-window") }
+                    if (!napcat.qrCodeReady) runCatching { RuntimeService.command(this@DesktopWebUiActivity, "napcat-focus-window") }
                     reload()
                 }
             }
         }
     }
 
+    private fun qrStartThreshold(napcat: io.astrbot.android.runtime.NapCatState): Long =
+        napcat.lastStartAtMillis.takeIf { it > 0L } ?: napcat.startStartedAtMillis
+
+    private fun updateQrPanel(napcat: io.astrbot.android.runtime.NapCatState): Boolean {
+        val since = qrStartThreshold(napcat)
+        val qrAvailable = runCatching { napCatRepo.qrCodeAvailable(since) }.getOrDefault(false)
+        val visibility = decideQrPanel(napcat.onlineUin, qrAvailable, napcat.running, napcat.starting, preferDesktopView)
+        qrEligibleNow = visibility.eligible
+        val show = visibility.showQr
+        qrPanel.visibility = if (show) View.VISIBLE else View.GONE
+        qrToggleButton.visibility = if (visibility.showToggle) View.VISIBLE else View.GONE
+        toolbarToggle.visibility = if (visibility.eligible) View.VISIBLE else View.GONE
+        toolbarToggle.text = if (show) "查看桌面" else "查看二维码"
+        if (!show) return false
+        val file = runCatching { napCatRepo.qrCodeFile }.getOrNull()
+        if (file != null && file.isFile) {
+            val stamp = (file.lastModified() shl 20) xor file.length()
+            if (stamp != qrImageStamp) {
+                val bitmap = runCatching { android.graphics.BitmapFactory.decodeFile(file.path) }.getOrNull()
+                if (bitmap != null) {
+                    qrImage.setImageBitmap(bitmap)
+                    qrImageStamp = stamp
+                }
+            }
+        }
+        val elapsed = if (napcat.starting && napcat.startStartedAtMillis > 0L)
+            ((System.currentTimeMillis() - napcat.startStartedAtMillis) / 1000L).coerceAtLeast(0L) else 0L
+        qrStatus.text = when {
+            napcat.starting -> "正在启动：${napCatStartStepLabel(napcat.startStep)} · 已用 ${elapsed}s / 上限 120 秒"
+            else -> "请用手机 QQ 扫描上方二维码登录；二维码保存在本机 cache/qrcode.png"
+        }
+        qrLogs.text = napcat.recentLog.takeLast(20).joinToString("\n")
+        return true
+    }
+
     private fun updateRecovery() {
         val state = DesktopStore.state.value
         val napcat = NapCatStore.state.value
-        val busy = state.busy || napcat.busy
+        val manager = RuntimeStore.state.value
+        val relevantError = qrPageRelevantError(napcat.error, manager.error, manager.problem?.operation,
+            napcat.running, napcat.onlineUin, state.configuration.installed)
+        val busy = state.busy || napcat.busy || manager.busy
         val desktopStarting = state.running && !state.webUiReady && state.error == null
-        val shouldShow = !state.configuration.installed || !state.running || !state.webUiReady || state.error != null ||
-            failure || noVncState != "connected" || !napcat.running
+        val showQr = updateQrPanel(napcat)
+        // Logged-in NapCat must not be covered by stale/unrelated manager errors; show desktop/noVNC.
+        val shouldShow = !showQr && (!state.configuration.installed || !state.running || !state.webUiReady || state.error != null ||
+            failure || noVncState != "connected" || !napcat.running || napcat.starting || relevantError != null ||
+            (manager.executing && !napcat.running))
         recovery.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        val elapsed = if (napcat.starting && napcat.startStartedAtMillis > 0L)
+            ((System.currentTimeMillis() - napcat.startStartedAtMillis) / 1000L).coerceAtLeast(0L)
+        else if (manager.executing && manager.operationStartedAtMillis > 0L)
+            ((System.currentTimeMillis() - manager.operationStartedAtMillis) / 1000L).coerceAtLeast(0L) else 0L
         message.text = when {
+            relevantError != null -> "启动失败：$relevantError"
             !state.configuration.installed -> AppText.get(R.string.desktop_install_first)
+            napcat.starting -> "正在启动 Linux QQ 与 NapCat：${napCatStartStepLabel(napcat.startStep)} · 已用 ${elapsed}s（上限 120 秒）"
+            manager.executing && !napcat.running -> manager.phase.ifBlank { "正在处理 QQ / NapCat 启动…" } +
+                if (elapsed > 0L) " · 已用 ${elapsed}s" else ""
             !state.running -> AppText.get(R.string.ui_stopped)
             state.error != null -> "${AppText.get(R.string.desktop_unavailable)}（${state.error}）"
             desktopStarting -> "桌面启动中：等待 Xvfb / x11vnc 5920 / noVNC 6081 全部就绪…"
@@ -432,11 +575,15 @@ class DesktopWebUiActivity : LocalizedActivity() {
             noVncState == "auth" -> "正在自动填写 VNC 密码…"
             noVncState == "empty" -> "noVNC 已连接，画面尚未渲染…请稍候或点击重试"
             noVncState != "connected" -> "noVNC 连接中… ${noVncDetail}".trim()
-            !napcat.running -> if (napcat.error != null) "QQ 未运行：${napcat.error}\n桌面可能为空白，请点击重试重启 QQ。"
-                else "QQ 尚未运行或登录窗口未显示，桌面可能为空白。请点击重试启动 QQ。"
-            else -> "正在等待 QQ 登录窗口显示二维码…"
+            !napcat.running -> "QQ 尚未运行，请点击重试启动 QQ，或使用“直接启动 QQ（不注入）”。"
+            else -> "正在等待 NapCat 登录二维码…"
         }
+        val recent = if (napcat.starting || relevantError != null || !napcat.running) napcat.recentLog.takeLast(20) else emptyList()
+        recoveryLogs.text = recent.joinToString("\n")
+        recoveryLogs.visibility = if (recent.isNotEmpty()) View.VISIBLE else View.GONE
         retry.text = when {
+            napcat.starting || napcat.busy -> "取消启动"
+            relevantError != null && !napcat.running -> "重试启动"
             !state.running -> AppText.get(R.string.desktop_start)
             desktopStarting -> "桌面启动中"
             state.error != null -> "重启桌面"
@@ -444,7 +591,10 @@ class DesktopWebUiActivity : LocalizedActivity() {
             !napcat.running -> "启动 QQ"
             else -> AppText.get(R.string.ui_refresh)
         }
-        retry.isEnabled = state.configuration.installed && !busy && !state.paused && !desktopStarting
+        retry.isEnabled = when {
+            napcat.starting || napcat.busy -> true
+            else -> state.configuration.installed && !busy && !state.paused && !desktopStarting
+        }
         statusText.text = buildString {
             append("noVNC: ")
             append(when (noVncState) {
@@ -454,9 +604,21 @@ class DesktopWebUiActivity : LocalizedActivity() {
                 "empty" -> "已连接（画面未渲染）"
                 else -> if (state.webUiReady) "连接中" else "等待桌面"
             })
-            append(" · QQ: "); append(if (napcat.running) "运行中" else "未运行")
+            append(" · NapCat: ")
+            append(when {
+                napcat.starting -> "启动中(${napCatStartStepLabel(napcat.startStep)})"
+                napcat.running && !napcat.onlineUin.isNullOrBlank() -> "已登录"
+                napcat.running && napcat.qrCodeReady -> "运行中·二维码就绪"
+                napcat.running -> "运行中"
+                else -> "未运行"
+            })
             append(" · 桌面: "); append(if (state.webUiReady) "就绪" else "启动中")
         }
+    }
+
+    private fun exportDiagnostics() {
+        runCatching { exportLauncher.launch("astrbot-diagnostics.zip") }
+            .onFailure { toast(this, it.message ?: "无法打开导出位置") }
     }
 
     private fun showDiagnostics() {

@@ -91,11 +91,20 @@ class DiagnosticsRepository(private val context: Context) {
                 logs.put(JSONObject().put("category", category.name).put("entry", name).put("status", status).put("bytes", file.length()))
             }
             report.put("logs", logs)
+            progress(AppText.get(R.string.ui_collecting_system_version_and_runtime_information))
+            val runtimeRoot = File(context.filesDir, "runtime-data/ubuntu")
+            val napcatDiagnostics = if (File(runtimeRoot, ".astrbot-bootstrap.json").isFile) {
+                currentCoroutineContext().ensureActive()
+                val repository = NapCatRepository(context)
+                try { runCatching { repository.collectDiagnostics() }.getOrElse { "diagnostics error: ${it.javaClass.simpleName}" } }
+                finally { runCatching { repository.close() } }
+            } else null
             val archive = File(cache, "diagnostics.zip")
             ZipOutputStream(BufferedOutputStream(FileOutputStream(archive))).use { zip ->
                 fun text(name: String, value: String) { zip.putNextEntry(ZipEntry(name)); zip.write(value.toByteArray(Charsets.UTF_8)); zip.closeEntry() }
                 text("report.json", report.toString(2))
                 text("README.txt", NOTICE)
+                napcatDiagnostics?.let { text("napcat-diagnostics.txt", it) }
                 val buffer = ByteArray(128 * 1024)
                 entries.forEach { (name, file) ->
                     zip.putNextEntry(ZipEntry(name))

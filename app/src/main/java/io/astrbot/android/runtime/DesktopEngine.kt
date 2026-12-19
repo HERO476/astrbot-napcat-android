@@ -4,6 +4,7 @@ import android.content.Context
 import io.astrbot.android.AppText
 import io.astrbot.android.R
 import io.astrbot.android.checkLocalized
+import io.astrbot.android.core.QqWindowMatcher
 import io.astrbot.android.core.SecretRedactor
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -156,7 +157,9 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
             while (owned.process.isAlive) {
                 val windows = runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
                     "/usr/bin/xwininfo", "-root", "-tree", timeoutSeconds = 5)
-                if (windows.exitCode == 0 && windows.output.contains("\"qq\"", ignoreCase = true)) return@withTimeoutOrNull true
+                if (windows.exitCode == 0 && QqWindowMatcher.parseTree(windows.output).any {
+                        QqWindowMatcher.matches(it, null, emptySet())
+                    }) return@withTimeoutOrNull true
                 delay(500)
             }
             false

@@ -99,13 +99,21 @@ private enum class TakeoverStage { INIT, QQ, CONFIGURE, START, RUNNING }
     }
     val busy = state.busy || napcat.busy
     var lastAction by remember { mutableStateOf<String?>(null) }
-    // Tapping the takeover opens the QR page as soon as QQ is actually running.
-    var awaitingQr by remember { mutableStateOf(false) }
-    LaunchedEffect(napcat.running, napcat.error) {
-        if (awaitingQr && napcat.running) { awaitingQr = false; onDesktop() }
-        if (awaitingQr && !napcat.busy && napcat.error != null) awaitingQr = false
-    }
     fun run(action: String) { lastAction = action; onCommand(action) }
+    fun takeOver() {
+        val decision = decideTakeover(
+            environmentInstalled = state.environmentInstalled,
+            componentsReady = state.componentsReady,
+            running = napcat.running,
+            starting = napcat.starting || napcat.busy,
+            busy = state.busy,
+            pendingRequest = false,
+            lastOperationFailed = !napcat.running && !busy &&
+                isNapCatRelatedFailure(napcat.error, state.error, state.problem?.operation),
+        )
+        if (decision.openQrPage) onDesktop()
+        decision.startupAction?.let { run(it) }
+    }
     val account = napcat.onlineUin ?: configuration.uin
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -144,12 +152,11 @@ private enum class TakeoverStage { INIT, QQ, CONFIGURE, START, RUNNING }
                 else -> R.string.home_qq_action_scan
             }), {
                 when (stage) {
-                    TakeoverStage.INIT -> run("initialize")
-                    TakeoverStage.RUNNING -> onDesktop()
-                    // One tap: install QQ if needed, release/inject/configure, start, then open the QR page.
-                    else -> { awaitingQr = true; run("napcat-oneclick") }
+                    TakeoverStage.INIT -> { onDesktop(); if (!busy) run("initialize") }
+                    // One tap: open the QR page immediately; idle startup runs in background.
+                    else -> takeOver()
                 }
-            }, Modifier.fillMaxWidth(), if (stage == TakeoverStage.RUNNING) ActionTone.NEUTRAL else ActionTone.START, enabled = !busy)
+            }, Modifier.fillMaxWidth(), if (stage == TakeoverStage.RUNNING) ActionTone.NEUTRAL else ActionTone.START, enabled = true)
             Text(AppText.get(R.string.home_qq_scan_hint), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -157,7 +164,7 @@ private enum class TakeoverStage { INIT, QQ, CONFIGURE, START, RUNNING }
                     Modifier.weight(1f), ActionTone.STOP, enabled = !busy)
                 if (lastAction != null && !busy) ManagerActionButton(AppText.get(R.string.home_qq_retry),
                     { lastAction?.let { run(it) } }, Modifier.weight(1f), ActionTone.RESTART, enabled = !busy)
-                TextButton(onClick = onNapCat, enabled = !busy, modifier = Modifier.weight(1f)) {
+                TextButton(onClick = onNapCat, enabled = true, modifier = Modifier.weight(1f)) {
                     Text(AppText.get(R.string.home_qq_manual))
                 }
             }

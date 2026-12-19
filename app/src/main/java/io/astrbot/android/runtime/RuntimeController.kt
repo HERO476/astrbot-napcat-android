@@ -597,6 +597,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     desktop.stopQq()
                     desktopRepository.setQqDesired(false)
                     if (!DesktopStore.state.value.running) { desktop.start(); desktopRepository.setDesired(true); desktop.refresh() }
+                    runCatching { napcatRepository.ensureCompatibilityConfig() }
                     updateState { it.copy(phase = AppText.get(R.string.napcat_starting)) }
                     napcat.start()
                     napcatRepository.setDesired(true)
@@ -621,6 +622,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     desktop.stopQq()
                     desktopRepository.setQqDesired(false)
                     if (!DesktopStore.state.value.running) { desktop.start(); desktopRepository.setDesired(true); desktop.refresh() }
+                    runCatching { napcatRepository.ensureCompatibilityConfig() }
                     napcat.start()
                     napcatRepository.setDesired(true)
                     napcat.refresh()
@@ -632,6 +634,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     desktop.stopQq()
                     desktopRepository.setQqDesired(false)
                     if (!DesktopStore.state.value.running) { desktop.start(); desktopRepository.setDesired(true); desktop.refresh() }
+                    runCatching { napcatRepository.ensureCompatibilityConfig() }
                     napcat.stop(); napcat.start()
                     napcatRepository.setDesired(true)
                     napcat.refresh()
@@ -644,6 +647,42 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                         AppText.get(R.string.qq_window_timeout_step, napCatStartStepText(NapCatStartStep.WAITING_LOGIN_WINDOW))
                     )
                 }
+                // Fallback when injection/headless startup cannot show the QR: launch plain QQ (no NapCat injection)
+                // so the user sees the real QQ QR window, then re-inject when ready.
+                "napcat-direct-qq" -> {
+                    updateState { it.copy(phase = "正在启动未注入 NapCat 的 QQ 登录窗口…") }
+                    checkLocalized(desktopRepository.configuration().installed) { AppText.get(R.string.desktop_install_first) }
+                    checkLocalized(desktopRepository.configuration().qqInstalled) { AppText.get(R.string.desktop_qq_install_first) }
+                    napcat.stop()
+                    NapCatStore.state.update { it.copy(error = null, starting = false, startStep = null, startStartedAtMillis = 0L,
+                        qrCodeReady = false, webUiListening = false, onlineUin = null) }
+                    napcatRepository.setDesired(false)
+                    desktop.stopQq()
+                    desktopRepository.setQqDesired(false)
+                    napcatRepository.detach()
+                    napcat.refresh()
+                    if (!DesktopStore.state.value.running) { desktop.start(); desktopRepository.setDesired(true); desktop.refresh() }
+                    desktop.startQq()
+                    desktopRepository.setQqDesired(true); desktop.refresh()
+                    updateState { it.copy(notice = "已启动未注入 NapCat 的 QQ 登录窗口；扫码登录后可点“重新注入 NapCat 并启动”。") }
+                }
+                "napcat-reinject" -> {
+                    updateState { it.copy(phase = AppText.get(R.string.napcat_oneclick_configure)) }
+                    checkLocalized(desktopRepository.configuration().installed) { AppText.get(R.string.desktop_install_first) }
+                    checkLocalized(desktopRepository.configuration().qqInstalled) { AppText.get(R.string.desktop_qq_install_first) }
+                    napcat.stop()
+                    desktop.stopQq()
+                    desktopRepository.setQqDesired(false)
+                    napcatRepository.writeOneBotConfigs()
+                    napcatRepository.inject()
+                    napcat.refresh()
+                    if (!DesktopStore.state.value.running) { desktop.start(); desktopRepository.setDesired(true); desktop.refresh() }
+                    updateState { it.copy(phase = AppText.get(R.string.napcat_starting)) }
+                    napcat.start()
+                    napcatRepository.setDesired(true)
+                    napcat.refresh()
+                    updateState { it.copy(notice = AppText.get(R.string.napcat_oneclick_done)) }
+                }
                 "napcat-after-login" -> {
                     updateState { it.copy(phase = AppText.get(R.string.napcat_applying_login)) }
                     napcat.stop()
@@ -651,6 +690,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     desktop.stopQq()
                     desktopRepository.setQqDesired(false)
                     if (!DesktopStore.state.value.running) { desktop.start(); desktopRepository.setDesired(true); desktop.refresh() }
+                    runCatching { napcatRepository.ensureCompatibilityConfig() }
                     napcat.start()
                     napcatRepository.setDesired(true)
                     napcat.refresh()
@@ -963,6 +1003,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     runCatching {
                         updateState { it.copy(phase = AppText.get(R.string.napcat_starting)) }
                         if (!DesktopStore.state.value.running) desktop.start()
+                        runCatching { napcatRepository.ensureCompatibilityConfig() }
                         withTimeoutOrNull(NAPCAT_AUTO_RESUME_TIMEOUT_MS) { napcat.start() }
                             ?: error(AppText.get(R.string.startup_operation_timeout, NAPCAT_AUTO_RESUME_TIMEOUT_MS / 1000, "napcat-reconcile"))
                     }.onFailure { failure ->
@@ -989,14 +1030,14 @@ class RuntimeController(private val context: Context, private val scope: Corouti
     }
 
     private fun mayStartNapCat(action: String): Boolean = action in setOf(
-        "napcat-oneclick", "napcat-start", "napcat-restart", "napcat-after-login",
+        "napcat-oneclick", "napcat-start", "napcat-restart", "napcat-after-login", "napcat-reinject",
         "reconcile", "initialize", "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open",
         "start", "restart",
     )
 
     private fun startupTimeoutMs(action: String): Long? = when (action) {
-        "napcat-start", "napcat-restart", "napcat-after-login", "napcat-focus-window" -> 150_000L
-        "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open" -> 120_000L
+        "napcat-start", "napcat-restart", "napcat-after-login", "napcat-reinject", "napcat-focus-window" -> 150_000L
+        "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open", "napcat-direct-qq" -> 120_000L
         "napcat-oneclick", "desktop-qq-install", "desktop-qq-install-deb", "desktop-install" -> 600_000L
         "initialize", "reconcile" -> 600_000L
         "start", "restart" -> 360_000L

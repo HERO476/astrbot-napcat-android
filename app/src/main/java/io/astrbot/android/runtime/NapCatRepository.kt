@@ -58,6 +58,14 @@ class NapCatRepository(private val context: Context) {
     private val preferences = context.getSharedPreferences("manager", Context.MODE_PRIVATE)
     private val qqRoot = File(context.filesDir, "manager/extensions/desktop/qq/opt/QQ")
     private val qqApp get() = File(qqRoot, "resources/app")
+    val qrCodeFile: File get() = File(program, "cache/qrcode.png")
+
+    fun qrCodeAvailable(sinceMillis: Long = 0L): Boolean = runCatching {
+        val file = qrCodeFile
+        file.isFile && file.length() > 0L && qrCodeModifiedAt() > sinceMillis
+    }.getOrDefault(false)
+    fun qrCodeModifiedAt(): Long = runCatching { qrCodeFile.lastModified() }.getOrDefault(0L)
+    fun clearQrCode() { runCatching { qrCodeFile.delete() } }
     private val client by lazy {
         OkHttpClient.Builder().connectTimeout(1, TimeUnit.SECONDS).readTimeout(2, TimeUnit.SECONDS)
             .callTimeout(3, TimeUnit.SECONDS).followRedirects(false).build()
@@ -81,6 +89,7 @@ class NapCatRepository(private val context: Context) {
             val staged = File(directory, "napcat.sh.new")
             staged.writeBytes(contents); Os.chmod(staged.path, 448); Os.rename(staged.path, launcher.path)
         }
+        ensureCompatibilityConfig()
     }
 
     fun configuration(): NapCatConfiguration {
@@ -303,9 +312,18 @@ class NapCatRepository(private val context: Context) {
     /** Re-apply the injection after a QQ install, update or restore that replaced resources/app. */
     fun reconcileInjection() {
         val current = configuration()
-        if (!current.programInstalled || !current.qqInstalled || current.injected) return
+        if (!current.programInstalled) return
+        ensureCompatibilityConfig()
+        if (!current.qqInstalled || current.injected) return
         inject()
         writeOneBotConfigs()
+    }
+
+    /** Ensure the PRoot-safe NapCat compatibility options even on start/restart/auto-resume paths. */
+    fun ensureCompatibilityConfig() {
+        if (!File(program, "napcat.mjs").isFile) return
+        val config = File(program, "config").apply { mkdirs() }
+        ensureCompatibilityConfig(config)
     }
 
     fun token(): String {
@@ -322,6 +340,7 @@ class NapCatRepository(private val context: Context) {
         if (!File(program, "napcat.mjs").isFile) return
         val secret = token()
         val config = File(program, "config").apply { mkdirs() }
+        ensureCompatibilityConfig(config)
         val webui = File(config, "webui.json")
         if (!webui.isFile) writeJsonAtomic(webui, JSONObject().put("host", "127.0.0.1")
             .put("port", WEBUI_PORT).put("token", secret))
@@ -330,6 +349,20 @@ class NapCatRepository(private val context: Context) {
             mergeOneBot(document, secret)
             writeJsonAtomic(file, document)
         }
+    }
+
+    /** Android PRoot stability: keep bypass hooks off and O3 hook mode compatible with v1.0.x. */
+    private fun ensureCompatibilityConfig(config: File) {
+        val file = File(config, "napcat.json")
+        val document = runCatching { if (file.isFile) JSONObject(file.readText()) else null }.getOrNull()
+            ?: JSONObject().put("fileLog", false).put("consoleLog", true)
+        document.put("consoleLog", true)
+        document.put("o3HookMode", 1)
+        val bypass = document.optJSONObject("bypass") ?: JSONObject()
+        listOf("hook", "window", "module", "process", "container", "js").forEach { bypass.put(it, false) }
+        document.put("bypass", bypass)
+        val content = document.toString(2) + "\n"
+        if (!file.isFile || file.readText() != content) writeJsonAtomic(file, document)
     }
 
     private fun configFiles(): List<File> {
@@ -468,6 +501,11 @@ class NapCatRepository(private val context: Context) {
     }
 
     fun diagnosticTail(): String = buildString {
+        val recent = NapCatStore.state.value.recentLog
+        if (recent.isNotEmpty()) {
+            append("\n[recent]\n")
+            recent.takeLast(20).forEach { append(it).append('\n') }
+        }
         append(RuntimeStore.log(context, LogCategory.NAPCAT).tail())
         val server = File(program, "logs")
         server.listFiles().orEmpty().filter { it.isFile && it.length() in 1..(2 * 1024 * 1024) }
@@ -475,6 +513,70 @@ class NapCatRepository(private val context: Context) {
                 append("\n[${file.name}]\n").append(SecretRedactor.redact(readLogTail(file, 8000)))
             }
     }.let { SecretRedactor.redact(it) }.takeLast(60000)
+
+    /** Full read-only snapshot for diagnostics export: launch command/env, QQ output, ps, X tree, xprop, ports. */
+    suspend fun collectDiagnostics(): String = withContext(Dispatchers.IO) {
+        val guestEnv = arrayOf("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority")
+        suspend fun run(vararg command: String, seconds: Long = 8): String = runCatching {
+            val result = runtime.execute(*command, timeoutSeconds = seconds)
+            "exit=${result.exitCode}\n${result.output.take(24000)}"
+        }.getOrElse { "failed: ${it.javaClass.simpleName}: ${it.message.orEmpty().take(200)}" }
+        fun probePort(port: Int): String = runCatching {
+            java.net.Socket().use { it.connect(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 500); "listening" }
+        }.getOrDefault("closed")
+        val packageFile = File(qqApp, "package.json")
+        val packageMain = runCatching { JSONObject(packageFile.readText()).optString("main") }.getOrNull()
+        val loader = File(qqApp, LOADER)
+        val oneBotCode = runCatching {
+            client.newCall(Request.Builder().url("http://127.0.0.1:$ONEBOT_PORT/").build()).execute().use { it.code }
+        }.getOrNull()
+        buildString {
+            appendLine("== NapCat / Linux QQ launch diagnostics ==")
+            appendLine("guest root: /manager/extensions/napcat/program")
+            appendLine("napcat.sh: ${launcher.path} exists=${launcher.isFile} bytes=${launcher.length()}")
+            appendLine("QQ binary: $qqRoot/qq exists=${File(qqRoot, "qq").isFile}")
+            appendLine("DISPLAY=:20 XAUTHORITY=${DesktopRepository.GUEST}/Xauthority")
+            appendLine("NAPCAT_WORKDIR=$GUEST/program NAPCAT_DISABLE_MULTI_PROCESS=1 NAPCAT_DISABLE_PIPE=1")
+            appendLine("command: /bin/bash ${launcher.path} (with ASTRBOT_DESKTOP_SESSION/ROLE=qq)")
+            appendLine("configuration: ${configuration()}")
+            appendLine("package.json main=$packageMain")
+            appendLine("loadNapCat.js exists=${loader.isFile} content=${runCatching { loader.readText().take(400) }.getOrDefault("")}")
+            appendLine("qrcode.png exists=${qrCodeAvailable()} bytes=${runCatching { qrCodeFile.length() }.getOrDefault(0)} modified=${qrCodeModifiedAt()}")
+            appendLine("config/napcat.json:")
+            appendLine(runCatching { File(program, "config/napcat.json").readText().take(4000) }.getOrDefault("(missing)"))
+            appendLine("== ports ==")
+            appendLine("OneBot $ONEBOT_PORT http=${oneBotCode ?: "none"} socket=${probePort(ONEBOT_PORT)}")
+            appendLine("NapCat WebUI $WEBUI_PORT socket=${probePort(WEBUI_PORT)}")
+            appendLine("AstrBot reverse $ASTRBOT_REVERSE_PORT socket=${probePort(ASTRBOT_REVERSE_PORT)}")
+            appendLine("noVNC 6081 socket=${probePort(6081)} vnc 5920 socket=${probePort(5920)}")
+            appendLine("== recent engine/QQ log ==")
+            appendLine(diagnosticTail().takeLast(24000))
+            appendLine("== ps (related) ==")
+            appendLine(run("/bin/sh", "-lc", "ps -ef 2>/dev/null | grep -E 'QQ/qq|napcat|Xvfb|fluxbox|x11vnc|websockify|dbus' | grep -v grep || true"))
+            appendLine("== xwininfo -root -tree ==")
+            appendLine(run(*guestEnv, "/usr/bin/xwininfo", "-root", "-tree"))
+            val tree = runCatching {
+                runtime.execute(*guestEnv, "/usr/bin/xwininfo", "-root", "-tree", timeoutSeconds = 5)
+            }.getOrNull()
+            val windows = tree?.output?.let { io.astrbot.android.core.QqWindowMatcher.parseTree(it) }.orEmpty()
+            appendLine("== xprop / xdotool ==")
+            appendLine(run("/bin/sh", "-lc", "command -v xprop || echo 'xprop: not found'; command -v xdotool || echo 'xdotool: not found'; " +
+                "xprop -root WM_NAME _NET_SUPPORTING_WM_CHECK 2>&1 || true; " +
+                "xdotool search --onlyvisible --class qq getwindowname %@ getwindowpid %@ 2>&1 || true"))
+            windows.take(12).forEach { window ->
+                appendLine("-- xprop -id ${window.id} (${window.title.take(60)}) --")
+                appendLine(run(*guestEnv, "/usr/bin/xprop", "-id", window.id, "WM_CLASS", "_NET_WM_PID", "WM_NAME", "_NET_WM_NAME", seconds = 4))
+            }
+            appendLine("== NapCat program/logs ==")
+            val server = File(program, "logs")
+            appendLine("files=" + server.listFiles().orEmpty().map { it.name }.joinToString(","))
+            server.listFiles().orEmpty().filter { it.isFile && it.length() in 1..(2 * 1024 * 1024) }
+                .sortedBy { it.name }.take(4).forEach { file ->
+                    appendLine("[${file.name}]")
+                    appendLine(readLogTail(file, 8000))
+                }
+        }.let { SecretRedactor.redact(it) }.takeLast(48000)
+    }
 
     private fun readLogTail(file: File, maxBytes: Int): String {
         if (file.length() <= maxBytes) return file.readText()

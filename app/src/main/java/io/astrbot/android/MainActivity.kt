@@ -29,6 +29,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.ServiceId
+import io.astrbot.android.core.decideTakeover
+import io.astrbot.android.core.isNapCatRelatedFailure
 import io.astrbot.android.runtime.BackgroundRecovery
 import io.astrbot.android.runtime.CompanionUpdateRuntime
 import io.astrbot.android.runtime.CompanionUpdateUiState
@@ -132,12 +134,22 @@ private fun CompanionRoot(activity: MainActivity) {
     }
 
     fun takeover() {
-        if (manager.busy) return
-        queuedNext = "napcat-oneclick"
-        queuedRequest = runCatching {
-            if (!manager.environmentInstalled || !manager.componentsReady) RuntimeService.command(activity, "initialize")
-            else RuntimeService.command(activity, "napcat-oneclick")
-        }.onFailure { message = it.message }.getOrNull()
+        val failure = !napcat.running && isNapCatRelatedFailure(napcat.error, manager.error, manager.problem?.operation)
+        val decision = decideTakeover(
+            environmentInstalled = manager.environmentInstalled,
+            componentsReady = manager.componentsReady,
+            running = napcat.running,
+            starting = napcat.starting || napcat.busy,
+            busy = manager.busy,
+            pendingRequest = queuedRequest != null || queuedNext != null,
+            lastOperationFailed = failure,
+        )
+        // Always navigate to the QR page first; busy/running/failed taps only navigate.
+        if (decision.openQrPage) openQr(activity)
+        val action = decision.startupAction ?: return
+        queuedNext = decision.queuedNext
+        queuedRequest = runCatching { RuntimeService.command(activity, action) }
+            .onFailure { message = it.message }.getOrNull()
         if (queuedRequest == null) queuedNext = null
     }
 
@@ -335,6 +347,7 @@ private fun HomeScreen(
     val batteryExempt = remember { mutableStateOf(false) }
     val notifications = remember { mutableStateOf(false) }
     val expanded = layout == CompanionWidthClass.EXPANDED
+    val napcatElapsed = rememberElapsedSeconds(napcat.starting, napcat.startStartedAtMillis)
     LaunchedEffect(Unit) {
         batteryExempt.value = permissionBatteryExempt(context)
         notifications.value = permissionNotifications(context)
@@ -415,12 +428,14 @@ private fun HomeScreen(
                 PortBadge("AstrBot 6199", napcat.astrBotListening)
             }
             if (!napcat.starting) napcat.error?.let { Text(it.take(220), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            if (napcat.starting) Text("${napCatStartStepLabel(napcat.startStep)} · 已用 ${napcatElapsed}s / 上限 120s",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (!expanded) {
-                ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
+                ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = true)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton("打开二维码", onOpenQr, Modifier.weight(1f), ActionTone.NEUTRAL,
-                    enabled = desktop.running && napcat.running)
+                    enabled = desktop.running || napcat.running || napcat.starting)
                 ManagerActionButton("进入 QQ 接管", { onNavigate(CompanionScreen.QQ) }, Modifier.weight(1f), ActionTone.NEUTRAL)
             }
         }
@@ -524,7 +539,7 @@ private fun HomeScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.widthIn(min = 220.dp).heightIn(min = 52.dp),
-                    ActionTone.PRIMARY, enabled = !manager.busy)
+                    ActionTone.PRIMARY, enabled = true)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {

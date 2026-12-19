@@ -600,6 +600,7 @@ internal fun QqScreen(
     var pendingReinstall by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmReinstall by rememberSaveable { mutableStateOf(false) }
     var installingDeb by remember { mutableStateOf(false) }
+    var directQqBusy by remember { mutableStateOf(false) }
     val logsVisible = expanded || showLogs
 
     val pickDeb = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -676,6 +677,12 @@ internal fun QqScreen(
                 napcat.running -> "等待扫码登录"
                 else -> "未登录"
             }, !account.isNullOrBlank())
+            StatusLine("登录二维码", when {
+                napcat.qrCodeReady -> "已生成（点“打开二维码桌面”查看）"
+                napcat.webUiListening -> "NapCat 服务已监听，等待二维码生成…"
+                napcat.starting -> "生成中（${napCatStartStepLabel(napcat.startStep)}）"
+                else -> "未生成"
+            }, napcat.qrCodeReady)
             StatusLine("OneBot 反向 WS", if (napcat.astrBotPlatform) "已写入 AstrBot 配置" else "未配置", napcat.astrBotPlatform)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PortChip("OneBot 3001", probe.oneBotListening || napcat.oneBotListening)
@@ -696,18 +703,18 @@ internal fun QqScreen(
                     )
                 }
             }
-            ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
+            ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = true)
             Text("首次使用会先准备内置运行环境，再自动下载并校验 Linux QQ、释放 NapCat、写入 OneBot 配置并启动桌面二维码；失败可重试或手动选择本地 deb。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ManagerActionButton(if (desktop.running) "打开二维码桌面" else "启动桌面二维码", {
-                    if (desktop.running) {
+                ManagerActionButton(if (desktop.running || napcat.running || napcat.starting) "打开二维码桌面" else "启动桌面二维码", {
+                    if (desktop.running || napcat.running || napcat.starting) {
                         runCatching { context.startActivity(Intent(context, DesktopWebUiActivity::class.java)) }
                     } else {
                         runCatching { RuntimeService.command(context, "desktop-start") }
                         onMessage("正在启动桌面，稍后再次点击打开二维码")
                     }
-                }, Modifier.weight(1f), ActionTone.ACCENT, enabled = !manager.busy)
+                }, Modifier.weight(1f), ActionTone.ACCENT, enabled = true)
                 val startingNow = napcat.starting
                 ManagerActionButton(
                     when {
@@ -720,10 +727,28 @@ internal fun QqScreen(
                     if (startingNow || napcat.running) ActionTone.STOP else ActionTone.START,
                     enabled = when {
                         startingNow -> true
-                        napcat.running -> !manager.busy
+                        napcat.running -> true
                         else -> !manager.busy && configuration.injected && configuration.qqInstalled
                     },
                 )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                ManagerActionButton("重启 QQ 窗口", {
+                    runCatching { RuntimeService.command(context, "napcat-restart") }
+                }, Modifier.weight(1f), ActionTone.RESTART, enabled = !manager.busy && configuration.injected && configuration.qqInstalled)
+                ManagerActionButton(if (directQqBusy) "正在启动 QQ…" else "直接启动 QQ（不注入）", {
+                    directQqBusy = true
+                    runCatching { RuntimeService.command(context, "napcat-direct-qq") }
+                        .onFailure { onMessage(it.message ?: "直接启动 QQ 失败") }
+                    onMessage("正在打开桌面 QQ 登录窗口（不注入 NapCat）")
+                    scope.launch { delay(800); directQqBusy = false }
+                }, Modifier.weight(1f), ActionTone.NEUTRAL,
+                    enabled = !manager.busy && configuration.qqInstalled && !directQqBusy)
+            }
+            if (!configuration.injected && configuration.qqInstalled) {
+                ManagerActionButton("重新注入 NapCat 并启动", {
+                    runCatching { RuntimeService.command(context, "napcat-reinject") }
+                }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton("登录后应用账号", {
@@ -742,6 +767,24 @@ internal fun QqScreen(
             ManagerActionButton("重放内置 NapCat 包", {
                 runCatching { RuntimeService.command(context, "napcat-bootstrap") }
             }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = !manager.busy)
+        }
+        if (napcat.recentLog.isNotEmpty() || napcat.error != null) {
+            ManagerSection("最近 20 行关键日志") {
+                val lines = napcat.recentLog.takeLast(20)
+                if (lines.isNotEmpty()) {
+                    Text(lines.joinToString("\n"), style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                napcat.error?.let {
+                    Text(it.take(400), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+        ManagerSection("QQ 接管帮助") {
+            Text("NapCat.Shell 为无窗口模式：登录二维码保存在本机 cache/qrcode.png 并由二维码页展示；" +
+                "若注入失败可用“直接启动 QQ（不注入）”先显示官方 QQ 登录窗口，再点“重新注入 NapCat 并启动”。" +
+                "失败后点“导出诊断日志”可获取启动命令、QQ 输出、进程树、窗口树、端口探测与 NapCat 日志。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         ManagerSection("自动同意好友") {
             Row(verticalAlignment = Alignment.CenterVertically) {

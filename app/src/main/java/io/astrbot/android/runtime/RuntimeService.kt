@@ -174,7 +174,7 @@ class RuntimeService : Service() {
         scope.launch {
             try { closingOperations.joinAll(); controller.close() }
             finally {
-                NapCatStore.state.update { it.copy(starting = false, busy = false, startStep = null, startStartedAtMillis = 0L) }
+                NapCatStore.state.update { it.copy(starting = false, busy = false, startStep = null, startStartedAtMillis = 0L, onlineUin = null) }
                 DesktopStore.state.update { it.copy(busy = false) }
                 RuntimeStore.state.update { it.copy(executing = false, operationStartedAtMillis = 0L, pendingRequests = emptySet()) }
                 wakeLock?.let { if (it.isHeld) it.release() }
