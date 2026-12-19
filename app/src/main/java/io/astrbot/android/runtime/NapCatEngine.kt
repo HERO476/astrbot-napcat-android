@@ -19,12 +19,27 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+enum class NapCatStartStep { PREPARING, WAITING_DISPLAY, LAUNCHING, WAITING_LOGIN_WINDOW, WAITING_RENDER, COMMITTING }
+
+internal fun napCatStartStepText(step: NapCatStartStep?): String = AppText.get(when (step) {
+    NapCatStartStep.PREPARING -> R.string.napcat_start_step_preparing
+    NapCatStartStep.WAITING_DISPLAY -> R.string.napcat_start_step_display
+    NapCatStartStep.LAUNCHING -> R.string.napcat_start_step_launch
+    NapCatStartStep.WAITING_LOGIN_WINDOW -> R.string.napcat_start_step_window
+    NapCatStartStep.WAITING_RENDER -> R.string.napcat_start_step_render
+    NapCatStartStep.COMMITTING -> R.string.napcat_start_step_committing
+    null -> R.string.napcat_starting
+})
+
 data class NapCatState(
     val configuration: NapCatConfiguration = NapCatConfiguration(),
     val running: Boolean = false, val starting: Boolean = false, val desired: Boolean = false,
     val oneBotListening: Boolean = false, val astrBotListening: Boolean = false,
     val onlineUin: String? = null, val busy: Boolean = false, val error: String? = null,
     val astrBotPlatform: Boolean = false,
+    val startStep: NapCatStartStep? = null,
+    val startStartedAtMillis: Long = 0L,
+    val lastStartDurationMs: Long = 0L,
 )
 object NapCatStore { val state = MutableStateFlow(NapCatState()) }
 
@@ -42,6 +57,10 @@ internal interface NapCatProcessHandle {
 
 internal interface NapCatEnvironment {
     val graceMs: Long get() = 3_000L
+    val startTotalTimeoutMs: Long get() = 120_000L
+    fun stepLabel(step: NapCatStartStep): String = step.name
+    fun startTimeoutMessage(seconds: Long, step: NapCatStartStep): String = "QQ startup timed out after ${seconds}s at ${step.name}"
+    fun windowTimeoutMessage(step: NapCatStartStep): String = "QQ window did not become ready at ${step.name}"
     fun prepareAssets()
     fun reconcileInjection()
     fun configuration(): NapCatConfiguration
@@ -139,6 +158,11 @@ private class DefaultNapCatEnvironment(private val context: Context) : NapCatEnv
     override fun desired(): Boolean = repository.desired()
     override fun hasAstrBotPlatform(): Boolean = repository.hasAstrBotPlatform()
     override fun log(line: String) { repositoryLogger().append(line) }
+    override fun stepLabel(step: NapCatStartStep): String = napCatStartStepText(step)
+    override fun startTimeoutMessage(seconds: Long, step: NapCatStartStep): String =
+        AppText.get(R.string.napcat_start_timeout_step, seconds, stepLabel(step))
+    override fun windowTimeoutMessage(step: NapCatStartStep): String =
+        AppText.get(R.string.qq_window_timeout_step, stepLabel(step))
     override fun close() { repository.close() }
 
     private fun repositoryLogger() = RuntimeStore.log(context, LogCategory.NAPCAT)
@@ -184,38 +208,59 @@ class NapCatEngine internal constructor(
     private suspend fun startManaged(session: CancellableStartGate.Session) {
         var committed = false
         var owned: Owned? = null
+        val startedAtWall = System.currentTimeMillis()
+        val startedAtNanos = System.nanoTime()
+        val totalTimeoutMs = env.startTotalTimeoutMs.coerceAtLeast(1L)
+        val deadlineNanos = startedAtNanos + totalTimeoutMs * 1_000_000L
+        var currentStep = NapCatStartStep.PREPARING
         try {
-            session.ensureActive()
+            ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
             env.prepareAssets()
+            ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
             stopLocked(cleanAll = false)
+            ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
+            beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
             // QQ install/update or a plain-QQ launch restores resources/app; re-apply the loader.
             env.reconcileInjection()
+            ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
             val configuration = env.configuration()
+            ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
             checkLocalized(configuration.programInstalled) { AppText.get(R.string.napcat_install_first) }
             checkLocalized(configuration.qqInstalled) { AppText.get(R.string.desktop_qq_install_first) }
             checkLocalized(configuration.injected) { AppText.get(R.string.napcat_inject_required) }
             // Leftovers from an earlier App process would own the port; never kill an unknown process.
-            for (port in listOf(NapCatRepository.ONEBOT_PORT, NapCatRepository.WEBUI_PORT)) checkLocalized(env.portAvailable(port)) {
-                AppText.get(R.string.napcat_port_in_use, port)
+            for (port in listOf(NapCatRepository.ONEBOT_PORT, NapCatRepository.WEBUI_PORT)) {
+                ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
+                checkLocalized(env.portAvailable(port)) { AppText.get(R.string.napcat_port_in_use, port) }
+                ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
             }
-            session.ensureActive()
-            NapCatStore.state.update { it.copy(starting = true, error = null) }
-            awaitDisplay(session)
-            session.ensureActive()
+            currentStep = NapCatStartStep.WAITING_DISPLAY
+            beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
+            awaitDisplay(session, deadlineNanos, startedAtNanos)
+            currentStep = NapCatStartStep.LAUNCHING
+            beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
             val launched = launch()
             owned = launched
             activeOwned.set(launched)
-            session.ensureActive()
+            ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
+            currentStep = NapCatStartStep.WAITING_LOGIN_WINDOW
+            beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
             // A live launcher alone does not mean the login/QR window is mapped.
-            val window = awaitLoginWindow(session, launched)
+            val window = awaitLoginWindow(session, launched, deadlineNanos, startedAtNanos)
             env.log("[QQ] login window mapped: ${window.id} ${window.width}x${window.height} \"${window.title}\"")
-            delayGrace(session, launched)
-            session.ensureActive()
+            currentStep = NapCatStartStep.WAITING_RENDER
+            beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
+            delayGrace(session, launched, deadlineNanos, startedAtNanos)
+            currentStep = NapCatStartStep.COMMITTING
+            beginStartStep(session, deadlineNanos, currentStep, startedAtWall, startedAtNanos)
+            val stillActive = currentCoroutineContext().isActive
             val committedHere = synchronized(control) {
-                if (session.isCancelled()) false else {
+                if (session.isCancelled() || !stillActive) false else {
                     process = launched
                     committed = true
-                    NapCatStore.state.update { it.copy(running = true, starting = false, error = null, oneBotListening = false) }
+                    val elapsed = (System.currentTimeMillis() - startedAtWall).coerceAtLeast(0L)
+                    NapCatStore.state.update { it.copy(running = true, starting = false, error = null,
+                        oneBotListening = false, startStep = null, startStartedAtMillis = 0L, lastStartDurationMs = elapsed) }
                     true
                 }
             }
@@ -234,36 +279,100 @@ class NapCatEngine internal constructor(
             if (!committed) {
                 val pending = activeOwned.get() ?: owned
                 val error = when (failure) {
-                    is CancellationException -> null
-                    else -> failure.userFacingMessage() ?: AppText.get(R.string.qq_window_timeout)
+                    // A watchdog timeout may already have written the timeout reason/step; preserve it.
+                    is CancellationException -> NapCatStore.state.value.error
+                    else -> failure.userFacingMessage() ?: env.startTimeoutMessage((totalTimeoutMs / 1000).coerceAtLeast(1), currentStep)
                 }
-                cleanupFailedStart(pending, error)
+                cleanupFailedStart(pending, error, startedAtWall)
             }
             throw failure
+        } finally {
+            if (!committed) {
+                synchronized(control) {
+                    if (process == null) NapCatStore.state.update {
+                        if (it.starting && it.startStep != null) it.copy(starting = false, startStep = null, startStartedAtMillis = 0L) else it
+                    }
+                }
+            }
         }
     }
 
-    private suspend fun awaitDisplay(session: CancellableStartGate.Session) {
-        val ready = withTimeoutOrNull(DISPLAY_WAIT_MS) {
+    private suspend fun ensureStartActive(
+        session: CancellableStartGate.Session,
+        deadlineNanos: Long,
+        step: NapCatStartStep,
+        startedAtNanos: Long,
+    ) {
+        session.ensureActive()
+        currentCoroutineContext().ensureActive()
+        if (remainingMs(deadlineNanos) <= 0L) throw startTimeout(step, startedAtNanos)
+    }
+
+    private suspend fun beginStartStep(
+        session: CancellableStartGate.Session,
+        deadlineNanos: Long,
+        step: NapCatStartStep,
+        startedAtWall: Long,
+        startedAtNanos: Long,
+    ) {
+        ensureStartActive(session, deadlineNanos, step, startedAtNanos)
+        updateStartStep(step, startedAtWall)
+        if (session.isCancelled() || !currentCoroutineContext().isActive) {
+            NapCatStore.state.update {
+                if (it.starting && it.startStep == step) it.copy(starting = false, startStep = null, startStartedAtMillis = 0L) else it
+            }
+            session.ensureActive()
+            currentCoroutineContext().ensureActive()
+        }
+    }
+
+    private fun updateStartStep(step: NapCatStartStep, startedAtWall: Long) {
+        NapCatStore.state.update { it.copy(starting = true, error = null, startStep = step,
+            startStartedAtMillis = if (it.startStartedAtMillis > 0L) it.startStartedAtMillis else startedAtWall) }
+    }
+
+    private fun remainingMs(deadlineNanos: Long): Long = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+
+    private fun startTimeout(step: NapCatStartStep, startedAtNanos: Long): LocalizedStateException {
+        val elapsedMs = ((System.nanoTime() - startedAtNanos) / 1_000_000L).coerceAtLeast(0L)
+        val seconds = (elapsedMs / 1000L).coerceAtLeast(1L)
+        env.log("[QQ] start timeout step=${env.stepLabel(step)} after ${elapsedMs}ms")
+        return LocalizedStateException(env.startTimeoutMessage(seconds, step))
+    }
+
+    private suspend fun awaitDisplay(session: CancellableStartGate.Session, deadlineNanos: Long, startedAtNanos: Long) {
+        val budget = minOf(DISPLAY_WAIT_MS, remainingMs(deadlineNanos))
+        if (budget <= 0L) throw startTimeout(NapCatStartStep.WAITING_DISPLAY, startedAtNanos)
+        val ready = withTimeoutOrNull(budget) {
             while (true) {
-                session.ensureActive()
+                ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_DISPLAY, startedAtNanos)
                 if (env.displayProbe() && env.desktopReady()) return@withTimeoutOrNull true
+                ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_DISPLAY, startedAtNanos)
                 delay(400)
             }
             @Suppress("UNREACHABLE_CODE") false
         }
         session.ensureActive()
-        checkLocalized(ready == true) { AppText.get(R.string.napcat_display_missing) }
+        currentCoroutineContext().ensureActive()
+        if (ready != true) throw startTimeout(NapCatStartStep.WAITING_DISPLAY, startedAtNanos)
     }
 
-    private suspend fun awaitLoginWindow(session: CancellableStartGate.Session, owned: Owned): NapCatWindow {
+    private suspend fun awaitLoginWindow(
+        session: CancellableStartGate.Session,
+        owned: Owned,
+        deadlineNanos: Long,
+        startedAtNanos: Long,
+    ): NapCatWindow {
         var focusedOnce = false
         var lastFocusSuccessAt = 0L
         var lastFocusAttemptAt = 0L
-        val window = withTimeoutOrNull(WINDOW_WAIT_MS) {
+        val budget = minOf(WINDOW_WAIT_MS, remainingMs(deadlineNanos))
+        if (budget <= 0L) throw startTimeout(NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
+        val window = withTimeoutOrNull(budget) {
             while (owned.process.isAlive) {
-                session.ensureActive()
+                ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
                 val windows = env.windowCandidates()
+                ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
                 val visible = windows.firstOrNull { it.viewable }
                 if (visible != null) return@withTimeoutOrNull visible
                 val candidate = windows.maxByOrNull { it.width * it.height }
@@ -273,11 +382,12 @@ class NapCatEngine internal constructor(
                         (lastFocusAttemptAt == 0L || now - lastFocusAttemptAt >= 1_500)
                     if (shouldTry) {
                         lastFocusAttemptAt = now
-                        session.ensureActive()
+                        ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
                         if (env.focusWindow(candidate.id)) {
                             focusedOnce = true
                             lastFocusSuccessAt = now
                         }
+                        ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
                     }
                 }
                 delay(1_000)
@@ -285,17 +395,30 @@ class NapCatEngine internal constructor(
             null
         }
         session.ensureActive()
-        if (window == null || !owned.process.isAlive) {
-            throw LocalizedStateException(AppText.get(R.string.qq_window_timeout))
+        currentCoroutineContext().ensureActive()
+        if (window == null) {
+            if (!owned.process.isAlive) throw LocalizedStateException(env.windowTimeoutMessage(NapCatStartStep.WAITING_LOGIN_WINDOW))
+            throw startTimeout(NapCatStartStep.WAITING_LOGIN_WINDOW, startedAtNanos)
         }
         return window
     }
 
-    private suspend fun delayGrace(session: CancellableStartGate.Session, owned: Owned) {
-        if (env.graceMs > 0L) delay(env.graceMs)
-        session.ensureActive()
+    private suspend fun delayGrace(session: CancellableStartGate.Session, owned: Owned, deadlineNanos: Long, startedAtNanos: Long) {
+        val budget = remainingMs(deadlineNanos)
+        if (env.graceMs > 0L) {
+            if (budget <= 0L) throw startTimeout(NapCatStartStep.WAITING_RENDER, startedAtNanos)
+            if (env.graceMs > budget) {
+                delay(budget)
+                ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_RENDER, startedAtNanos)
+                throw startTimeout(NapCatStartStep.WAITING_RENDER, startedAtNanos)
+            }
+            delay(env.graceMs)
+            ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_RENDER, startedAtNanos)
+        } else {
+            ensureStartActive(session, deadlineNanos, NapCatStartStep.WAITING_RENDER, startedAtNanos)
+        }
         if (!owned.process.isAlive) {
-            throw LocalizedStateException(AppText.get(R.string.qq_window_timeout))
+            throw LocalizedStateException(env.windowTimeoutMessage(NapCatStartStep.WAITING_RENDER))
         }
     }
 
@@ -331,7 +454,7 @@ class NapCatEngine internal constructor(
         recoverBounded(owned.session, all = false, budgetMs = RECOVER_BUDGET_MS)
         synchronized(control) {
             if (process == null) NapCatStore.state.update { state -> state.copy(running = false, oneBotListening = false,
-                starting = false, error = AppText.get(R.string.napcat_exited, code)) }
+                starting = false, startStep = null, startStartedAtMillis = 0L, error = AppText.get(R.string.napcat_exited, code)) }
         }
     }
 
@@ -346,7 +469,7 @@ class NapCatEngine internal constructor(
      * One-time cleanup ownership: whichever of start-catch/stop claims the atomic flag terminates
      * and recovers the process; the other waits for cleanupDone (bounded) and never duplicates it.
      */
-    private suspend fun cleanupFailedStart(owned: Owned?, error: String?, waitMs: Long = CLEANUP_WAIT_MS) {
+    private suspend fun cleanupFailedStart(owned: Owned?, error: String?, startedAtWall: Long = 0L, waitMs: Long = CLEANUP_WAIT_MS) {
         if (owned != null) {
             if (owned.cleanupStarted.compareAndSet(false, true)) {
                 withContext(NonCancellable + Dispatchers.IO) {
@@ -362,7 +485,14 @@ class NapCatEngine internal constructor(
                 if (!finished) env.log("[QQ] cleanup wait timed out after ${waitMs}ms; converged to STOPPED")
             }
         }
-        NapCatStore.state.update { it.copy(starting = false, running = false, oneBotListening = false, error = error) }
+        val duration = if (startedAtWall > 0L) (System.currentTimeMillis() - startedAtWall).coerceAtLeast(0L) else null
+        NapCatStore.state.update {
+            // Never clear a timeout/error written by the watchdog while cleanup is converging.
+            val finalError = error ?: it.error
+            it.copy(starting = false, running = false, oneBotListening = false, error = finalError,
+                startStep = null, startStartedAtMillis = 0L,
+                lastStartDurationMs = duration ?: it.lastStartDurationMs)
+        }
     }
 
     private suspend fun cleanupOwned(owned: Owned) {
@@ -442,7 +572,8 @@ class NapCatEngine internal constructor(
             if (owned != null || cleanAll) recoverBounded(owned?.session, all = cleanAll, budgetMs = budget)
         } finally {
             synchronized(control) {
-                if (process == null) NapCatStore.state.update { it.copy(running = false, starting = false, oneBotListening = false) }
+                if (process == null) NapCatStore.state.update { it.copy(running = false, starting = false, oneBotListening = false,
+                    startStep = null, startStartedAtMillis = 0L) }
             }
         }
     }
@@ -454,8 +585,9 @@ class NapCatEngine internal constructor(
     }
 
     companion object {
-        private const val DISPLAY_WAIT_MS = 90_000L
-        private const val WINDOW_WAIT_MS = 180_000L
+        private const val DEFAULT_START_TIMEOUT_MS = 120_000L
+        private const val DISPLAY_WAIT_MS = 45_000L
+        private const val WINDOW_WAIT_MS = 90_000L
         private const val GATE_CANCEL_WAIT_MS = 500L
         private const val TERMINATE_GRACE_MS = 1_000L
         private const val KILL_GRACE_MS = 1_000L

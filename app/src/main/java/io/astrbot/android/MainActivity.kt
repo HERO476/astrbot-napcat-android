@@ -104,6 +104,7 @@ private fun CompanionRoot(activity: MainActivity) {
     val updateRepo = remember { CompanionUpdateRuntime.repository(context) }
     val providerState by providerRepo.snapshot.collectAsStateWithLifecycle()
     val updateState by CompanionUpdateRuntime.state.collectAsStateWithLifecycle()
+    val operationElapsed = rememberElapsedSeconds(manager.executing, manager.operationStartedAtMillis)
     val rootScope = rememberCoroutineScope()
     var personaState by remember { mutableStateOf(CompanionPersonaSnapshot()) }
 
@@ -199,8 +200,13 @@ private fun CompanionRoot(activity: MainActivity) {
                         }
                     }
                     if (manager.busy) {
-                        Text(manager.phase.ifBlank { "处理中…" }, Modifier.padding(horizontal = 16.dp),
-                            style = MaterialTheme.typography.bodySmall)
+                        val stepSuffix = if (napcat.starting) " · ${napCatStartStepLabel(napcat.startStep)}（已用 ${rememberElapsedSeconds(napcat.starting, napcat.startStartedAtMillis)}s）" else ""
+                        Text(
+                            manager.phase.ifBlank { "处理中…" } + stepSuffix +
+                                (if (manager.executing && manager.operationStartedAtMillis > 0L) " · 已用 ${operationElapsed}s" else ""),
+                            Modifier.padding(horizontal = 16.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
                         LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
                     }
                 }
@@ -351,6 +357,7 @@ private fun HomeScreen(
             StatusLine("AstrBot", when {
                 astrbot == null -> "未知"
                 astrbotRunning -> "运行中"
+                astrbot.desiredRunning && manager.error != null && !manager.busy -> "启动失败 / 未就绪"
                 astrbot.desiredRunning -> "启动中 / 等待就绪"
                 astrbot.process == ProcessState.CRASHED -> "异常退出"
                 else -> "已停止"
@@ -395,19 +402,19 @@ private fun HomeScreen(
             StatusLine("登录状态", when {
                 napcat.running && !napcat.onlineUin.isNullOrBlank() -> "已登录 · ${napcat.onlineUin}"
                 napcat.running -> "运行中，等待扫码登录"
-                napcat.starting -> "启动中…"
+                napcat.starting -> "启动中…（${napCatStartStepLabel(napcat.startStep)}）"
                 else -> "未登录 / 未启动"
             }, !napcat.onlineUin.isNullOrBlank())
             StatusLine("运行状态", when {
                 napcat.running -> "运行中"
-                napcat.starting -> "启动中"
+                napcat.starting -> "启动中（${napCatStartStepLabel(napcat.startStep)}）"
                 else -> "已停止"
             }, napcat.running)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PortBadge("OneBot 3001", napcat.oneBotListening)
                 PortBadge("AstrBot 6199", napcat.astrBotListening)
             }
-            napcat.error?.let { Text(it.take(200), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            if (!napcat.starting) napcat.error?.let { Text(it.take(220), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             if (!expanded) {
                 ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
             }

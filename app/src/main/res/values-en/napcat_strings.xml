@@ -120,4 +120,14 @@
     <string name="napcat_friend_auto_summary">On by default: anyone who asks to add the bot is approved. Combined with private chat being on by default, strangers can message it — use with care.</string>
     <string name="napcat_friend_auto_restart">Saved; takes effect after AstrBot restarts</string>
     <string name="napcat_friend_auto_failed">Could not save; check storage and retry</string>
+
+    <string name="napcat_start_step_preparing">Preparing Linux QQ and NapCat</string>
+    <string name="napcat_start_step_display">Waiting for desktop display (Xvfb)</string>
+    <string name="napcat_start_step_launch">Launching Linux QQ process</string>
+    <string name="napcat_start_step_window">Waiting for QQ login window / QR code</string>
+    <string name="napcat_start_step_render">Waiting for QR code rendering</string>
+    <string name="napcat_start_step_committing">Finalizing startup</string>
+    <string name="napcat_start_timeout_step">Startup timed out after %1$d s at step: %2$s. Check or export diagnostics and retry.</string>
+    <string name="startup_operation_timeout">Startup timed out after %1$d s: operation %2$s did not finish and was stopped. Check or export diagnostics and retry.</string>
+    <string name="startup_operation_timeout_step">Startup timed out after %1$d s: operation %2$s stalled at step "%3$s" and was stopped. Check or export diagnostics and retry.</string>
 </resources>

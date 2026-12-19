@@ -120,4 +120,14 @@
     <string name="napcat_friend_auto_summary">默认开启：任何申请加好友的人都会被自动通过。配合“私聊默认开启对话”，可能被陌生人打扰，请谨慎使用。</string>
     <string name="napcat_friend_auto_restart">已保存，重启 AstrBot 后生效</string>
     <string name="napcat_friend_auto_failed">保存失败，请检查存储空间后重试</string>
+
+    <string name="napcat_start_step_preparing">准备启动 Linux QQ 与 NapCat</string>
+    <string name="napcat_start_step_display">等待桌面显示（Xvfb）就绪</string>
+    <string name="napcat_start_step_launch">启动 Linux QQ 进程</string>
+    <string name="napcat_start_step_window">等待 QQ 登录窗口 / 二维码</string>
+    <string name="napcat_start_step_render">等待二维码画面渲染</string>
+    <string name="napcat_start_step_committing">完成启动</string>
+    <string name="napcat_start_timeout_step">启动超时（%1$d 秒）：卡在「%2$s」。请查看/导出诊断日志后重试。</string>
+    <string name="startup_operation_timeout">启动超时（%1$d 秒）：操作 %2$s 未完成，已终止。请查看/导出诊断日志后重试。</string>
+    <string name="startup_operation_timeout_step">启动超时（%1$d 秒）：操作 %2$s 卡在「%3$s」，已终止。请查看/导出诊断日志后重试。</string>
 </resources>

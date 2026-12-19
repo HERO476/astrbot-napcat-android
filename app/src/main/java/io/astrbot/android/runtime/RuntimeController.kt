@@ -31,6 +31,7 @@ data class ManagerState(
     val environmentInstalled: Boolean = false,
     val componentsReady: Boolean = false,
     val executing: Boolean = false,
+    val operationStartedAtMillis: Long = 0L,
     val pendingRequests: Set<String> = emptySet(),
     val phase: String = AppText.get(R.string.ui_checking_runtime),
     val error: String? = null,
@@ -335,8 +336,13 @@ class RuntimeController(private val context: Context, private val scope: Corouti
         val readOnlyCheck = action in setOf("export-diagnostics", "share-diagnostics", "check-environment")
         val prepareDesktop = action == "desktop-install" || action in setOf("initialize", "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open", "desktop-qq-install", "desktop-lan-save") &&
             !desktopRepository.configuration().installed
-        updateState { it.copy(executing = true, error = if (readOnlyCheck) diagnosticSnapshot.error else null,
+        updateState { it.copy(executing = true, operationStartedAtMillis = System.currentTimeMillis(),
+            error = if (readOnlyCheck) diagnosticSnapshot.error else null,
             problem = if (readOnlyCheck) diagnosticSnapshot.currentProblem() else null, notice = null) }
+        if (!readOnlyCheck && mayStartNapCat(action)) NapCatStore.state.update { state ->
+            if (state.starting) state.copy(error = null)
+            else state.copy(error = null, startStep = null, startStartedAtMillis = 0L)
+        }
         if (action.startsWith("ssh-")) SshStore.state.update { it.copy(busy = true, error = null) }
         if (action.startsWith("cpolar-")) CpolarStore.state.update { it.copy(busy = true, error = null) }
         if (action.startsWith("harness-")) HarnessStore.state.update { it.copy(busy = true,error = null,downloaded = 0,total = 0, installation = null) }
@@ -344,6 +350,30 @@ class RuntimeController(private val context: Context, private val scope: Corouti
         if (action.startsWith("napcat-")) NapCatStore.state.update { it.copy(busy = true, error = null) }
         if (action.startsWith("task-")) UserTaskStore.state.update { it.copy(busy = true, error = null) }
         event(AppText.get(R.string.ui_start_1ae95, action, id?.label.orEmpty()))
+        val startupWatchdog = StartupTimeoutWatchdog(scope)
+        val startupTimeout = startupTimeoutMs(action)
+        if (startupTimeout != null && !readOnlyCheck) {
+            val executingJob = currentCoroutineContext()[Job]
+            startupWatchdog.arm(startupTimeout, executingJob) {
+                val napcatState = NapCatStore.state.value
+                val stuckStep = if (napcatState.starting) napcatState.startStep ?: NapCatStartStep.PREPARING else null
+                val timeoutSeconds = (startupTimeout / 1000L).coerceAtLeast(1L)
+                val timeoutText = if (stuckStep != null)
+                    AppText.get(R.string.startup_operation_timeout_step, timeoutSeconds, action, napCatStartStepText(stuckStep))
+                else AppText.get(R.string.startup_operation_timeout, timeoutSeconds, action)
+                event("[startup-timeout] $timeoutText")
+                NapCatStore.state.update { state ->
+                    if (state.starting || stuckStep != null) state.copy(starting = false, startStep = null, startStartedAtMillis = 0L, error = timeoutText)
+                    else state
+                }
+                DesktopStore.state.update { state ->
+                    if (state.busy) state.copy(busy = false, error = state.error ?: timeoutText) else state
+                }
+                val problem = OperationProblem.failed(action, RuntimeStore.state.value.phase, timeoutText, timeout = true)
+                updateState { it.copy(phase = timeoutText, error = timeoutText, problem = problem) }
+                timeoutText
+            }
+        }
         try {
             if (action == "check-environment") {
                 updateState { it.copy(phase = AppText.get(R.string.ui_checking_runtime_resources_and_webui_configuration)) }
@@ -397,6 +427,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
             }
             when (action) {
                 "reconcile" -> {
+                    updateState { it.copy(phase = AppText.get(R.string.ui_checking_runtime)) }
                     RuntimeStore.refreshInstallation(context)
                     // Provider/persona presets are additive and idempotent; a failure must never
                     // block the services that follow, so both the work and the wait are bounded.
@@ -609,7 +640,9 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 "napcat-focus-window" -> {
                     val ok = napcat.focusLoginWindow()
                     napcat.refresh()
-                    if (!ok) throw LocalizedStateException(AppText.get(R.string.qq_window_timeout))
+                    if (!ok) throw LocalizedStateException(
+                        AppText.get(R.string.qq_window_timeout_step, napCatStartStepText(NapCatStartStep.WAITING_LOGIN_WINDOW))
+                    )
                 }
                 "napcat-after-login" -> {
                     updateState { it.copy(phase = AppText.get(R.string.napcat_applying_login)) }
@@ -829,8 +862,9 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 else -> error(AppText.get(R.string.ui_unknown_runtime_operation))
             }
         } catch (_: TimeoutCancellationException) {
-            if (action.startsWith("desktop-")) DesktopStore.state.update { it.copy(error = AppText.get(R.string.desktop_operation_failed)) }
-            if (action.startsWith("napcat-")) NapCatStore.state.update { it.copy(error = AppText.get(R.string.napcat_operation_failed)) }
+            rollbackUnreadyServices(action, id)
+            if (action.startsWith("desktop-")) DesktopStore.state.update { it.copy(error = it.error ?: AppText.get(R.string.desktop_operation_failed)) }
+            if (action.startsWith("napcat-")) NapCatStore.state.update { it.copy(error = it.error ?: AppText.get(R.string.napcat_operation_failed)) }
             val message = if (action == "apply-backup")
                 AppText.get(R.string.ui_services_did_not_become_ready_after_import_recovery_of)
                 else if (action == "repair-environment") AppText.get(R.string.repair_timeout)
@@ -844,8 +878,18 @@ class RuntimeController(private val context: Context, private val scope: Corouti
             if (dashboardTask != null) dashboardUpdates.fail(dashboardTask, message)
         } catch (failure: DesktopInstallStopped) {
             updateState { it.copy(notice = AppText.get(R.string.desktop_transfer_stopped), phase = AppText.get(R.string.desktop_transfer_stopped)) }
-        } catch (failure: CancellationException) { throw failure }
+        } catch (failure: CancellationException) {
+            if (!startupWatchdog.isTimedOut) throw failure
+            val message = startupWatchdog.timeoutReason
+                ?: AppText.get(R.string.startup_operation_timeout, ((startupTimeout ?: 0L) / 1000L).coerceAtLeast(1L), action)
+            rollbackUnreadyServices(action, id)
+            val problem = OperationProblem.failed(action, RuntimeStore.state.value.phase, message, timeout = true)
+            event(problem.json().toString())
+            updateState { it.copy(error = problem.summary, problem = problem) }
+            if (dashboardTask != null) dashboardUpdates.fail(dashboardTask, message)
+        }
         catch (failure: Exception) {
+            rollbackUnreadyServices(action, id, failure, false)
             if (onlineUpdate)
                 event(UpdateNetworkDiagnostics.record(action, failure))
             val message = if (action.startsWith("desktop-")) failure.userFacingMessage() ?: AppText.get(R.string.desktop_operation_failed)
@@ -888,50 +932,88 @@ class RuntimeController(private val context: Context, private val scope: Corouti
             updateState { it.copy(error = problem.summary, problem = problem) }
             if (dashboardTask != null) dashboardUpdates.fail(dashboardTask, message)
         } finally {
+            startupWatchdog.disarm()
             withContext(NonCancellable) {
-                for (serviceId in resumeBots.filter { preferences.getBoolean("desired_${it.name}", false) }) runCatching { supervisors.getValue(serviceId).start() }.onFailure {
+                if (!startupWatchdog.isTimedOut) for (serviceId in resumeBots.filter { preferences.getBoolean("desired_${it.name}", false) }) runCatching { supervisors.getValue(serviceId).start() }.onFailure {
                     event(AppText.get(R.string.desktop_resume_failed, serviceId.label))
                 }
-                if (resumeSsh && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && sshRepository.desired()) {
+                if (!startupWatchdog.isTimedOut && resumeSsh && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && sshRepository.desired()) {
                     runCatching { ssh.start() }.onFailure {
                         SshStore.state.update { state -> state.copy(paused = false, error = AppText.get(R.string.ui_maintenance_finished_but_ssh_could_not_restart_check_the)) }
                     }
                 }
-                if ((resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && cpolarRepository.desired()) {
+                if (!startupWatchdog.isTimedOut && (resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && cpolarRepository.desired()) {
                     runCatching { cpolar.start() }.onFailure {
                         CpolarStore.state.update { state -> state.copy(paused = false, error = AppText.get(R.string.cpolar_start_error)) }
                     }
                 }
                 if (action.startsWith("ssh-")) SshStore.state.update { it.copy(busy = false) }
                 if (action.startsWith("cpolar-")) CpolarStore.state.update { it.copy(busy = false) }
-                if ((resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && harnessRepository.desired()) {
+                if (!startupWatchdog.isTimedOut && (resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && harnessRepository.desired()) {
                     runCatching { harness.start() }.onFailure { HarnessStore.state.update { it.copy(error = AppText.get(R.string.harness_failed)) } }
                 }
                 if (action.startsWith("harness-")) { harnessRepository.refresh(); HarnessStore.state.update { it.copy(busy = false) } }
-                if ((resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && desktopRepository.desired()) {
+                if (!startupWatchdog.isTimedOut && (resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && desktopRepository.desired()) {
                     runCatching {
                         desktop.start()
                         if (desktopRepository.qqDesired()) desktop.startQq()
                     }.onFailure { DesktopStore.state.update { state -> state.copy(paused = false, error = AppText.get(R.string.desktop_operation_failed)) } }
                 }
-                if ((resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && napcatRepository.desired()) {
+                if (!startupWatchdog.isTimedOut && (resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && napcatRepository.desired()) {
                     runCatching {
+                        updateState { it.copy(phase = AppText.get(R.string.napcat_starting)) }
                         if (!DesktopStore.state.value.running) desktop.start()
-                        napcat.start()
-                    }.onFailure { NapCatStore.state.update { state -> state.copy(error = AppText.get(R.string.napcat_operation_failed)) } }
+                        withTimeoutOrNull(NAPCAT_AUTO_RESUME_TIMEOUT_MS) { napcat.start() }
+                            ?: error(AppText.get(R.string.startup_operation_timeout, NAPCAT_AUTO_RESUME_TIMEOUT_MS / 1000, "napcat-reconcile"))
+                    }.onFailure { failure ->
+                        val message = if (failure is TimeoutCancellationException) {
+                            AppText.get(R.string.startup_operation_timeout, NAPCAT_AUTO_RESUME_TIMEOUT_MS / 1000, "napcat-reconcile")
+                        } else failure.userFacingMessage() ?: AppText.get(R.string.napcat_operation_failed)
+                        event("[startup] napcat auto-resume failed: ${SecretRedactor.redact(message)}")
+                        NapCatStore.state.update { state -> state.copy(starting = false, startStep = null,
+                            startStartedAtMillis = 0L, error = message) }
+                    }
                 }
                 if (action.startsWith("desktop-")) { desktop.refresh(); DesktopStore.state.update { it.copy(busy = false) } }
                 if (action.startsWith("napcat-")) { napcat.refresh(); NapCatStore.state.update { it.copy(busy = false) } }
                 if (action.startsWith("task-")) UserTaskStore.state.update { it.copy(busy = false) }
-                if (!readOnlyCheck) {
+                if (!readOnlyCheck && !startupWatchdog.isTimedOut) {
                     if (!backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair) retainLogs()
                     RuntimeStore.refreshInstallation(context)
                 }
-                updateState { it.copy(executing = false, phase = if (readOnlyCheck) diagnosticSnapshot.phase else it.phase) }
+                updateState { it.copy(executing = false, operationStartedAtMillis = 0L, phase = if (readOnlyCheck) diagnosticSnapshot.phase else it.phase) }
                 event(AppText.get(R.string.ui_finished_072d2, action))
             }
         }
         }
+    }
+
+    private fun mayStartNapCat(action: String): Boolean = action in setOf(
+        "napcat-oneclick", "napcat-start", "napcat-restart", "napcat-after-login",
+        "reconcile", "initialize", "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open",
+        "start", "restart",
+    )
+
+    private fun startupTimeoutMs(action: String): Long? = when (action) {
+        "napcat-start", "napcat-restart", "napcat-after-login", "napcat-focus-window" -> 150_000L
+        "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open" -> 120_000L
+        "napcat-oneclick", "desktop-qq-install", "desktop-qq-install-deb", "desktop-install" -> 600_000L
+        "initialize", "reconcile" -> 600_000L
+        "start", "restart" -> 360_000L
+        else -> null
+    }
+
+    /** If a start/reconcile operation ends with an unready AstrBot, do not leave desiredRunning stuck. */
+    private suspend fun rollbackUnreadyServices(action: String, id: ServiceId?, failure: Throwable? = null, watchdogTimedOut: Boolean = true) {
+        startupRecovery.rollbackForFailure(action, id, failure, watchdogTimedOut)
+    }
+
+    private val startupRecovery by lazy {
+        StartupServiceRecovery(
+            supervisors,
+            clearDesired = { serviceId -> preferences.edit().putBoolean("desired_${serviceId.name}", false).apply() },
+            log = { event(it) },
+        )
     }
 
     private suspend fun stopNapCatImmediately() {
@@ -1354,5 +1436,9 @@ class RuntimeController(private val context: Context, private val scope: Corouti
 
     private fun updateState(transform: (ManagerState) -> ManagerState) {
         RuntimeStore.state.update { if (RuntimeStore.owner === owner) transform(it) else it }
+    }
+
+    companion object {
+        private const val NAPCAT_AUTO_RESUME_TIMEOUT_MS = 150_000L
     }
 }

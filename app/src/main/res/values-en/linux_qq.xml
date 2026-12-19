@@ -64,4 +64,5 @@
     <string name="qq_snapshot_verify">Verifying preinstalled desktop resources…</string>
     <string name="qq_snapshot_extract">Extracting preinstalled desktop: %1$d entries</string>
     <string name="qq_window_timeout">The QQ window did not become ready. Check runtime logs and retry.</string>
+    <string name="qq_window_timeout_step">The QQ window did not become ready (%1$s). Check runtime logs and retry.</string>
 </resources>

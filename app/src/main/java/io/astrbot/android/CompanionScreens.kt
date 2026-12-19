@@ -552,6 +552,30 @@ private fun AddSourceDialog(repo: CompanionProviderRepository, onDismiss: () -> 
 
 // ---------------------------------------------------------------- QQ
 
+internal fun napCatStartStepLabel(step: NapCatStartStep?): String = AppText.get(when (step) {
+    NapCatStartStep.PREPARING -> R.string.napcat_start_step_preparing
+    NapCatStartStep.WAITING_DISPLAY -> R.string.napcat_start_step_display
+    NapCatStartStep.LAUNCHING -> R.string.napcat_start_step_launch
+    NapCatStartStep.WAITING_LOGIN_WINDOW -> R.string.napcat_start_step_window
+    NapCatStartStep.WAITING_RENDER -> R.string.napcat_start_step_render
+    NapCatStartStep.COMMITTING -> R.string.napcat_start_step_committing
+    null -> R.string.napcat_starting
+})
+
+@Composable
+internal fun rememberElapsedSeconds(active: Boolean, startedAtMillis: Long): Long {
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(active, startedAtMillis) {
+        if (active) {
+            while (true) {
+                now = System.currentTimeMillis()
+                delay(500)
+            }
+        }
+    }
+    return if (active && startedAtMillis > 0L) ((now - startedAtMillis) / 1000L).coerceAtLeast(0L) else 0L
+}
+
 @Composable
 internal fun QqScreen(
     context: Context,
@@ -587,6 +611,15 @@ internal fun QqScreen(
             installingDeb = false
         }
     }
+    val diagnosticsExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            runCatching { RuntimeService.command(context, "export-diagnostics", sourceUri = uri.toString()) }
+                .onFailure { onMessage(it.message ?: "导出诊断日志失败") }
+            onMessage("已开始导出诊断日志")
+        }
+    }
+    val napcatElapsed = rememberElapsedSeconds(napcat.starting, napcat.startStartedAtMillis)
+    val operationElapsed = rememberElapsedSeconds(manager.executing, manager.operationStartedAtMillis)
 
     LaunchedEffect(napcat.running, napcat.configuration, showLogs, expanded) {
         var tick = 0
@@ -614,7 +647,8 @@ internal fun QqScreen(
 
     val account = napcat.onlineUin ?: probe.onlineUin
     val controls: @Composable () -> Unit = {
-        (napcat.error ?: manager.error)?.let { ManagerNotice("QQ 接管错误", it.take(220), true) {} }
+        val errorText = if (napcat.starting) null else (napcat.error ?: manager.error)
+        errorText?.let { ManagerNotice("QQ 接管错误", it.take(260), true) {} }
         ManagerSection("QQ 接管状态") {
             StatusLine("运行环境", if (manager.componentsReady) "已就绪" else if (manager.environmentInstalled) "基础环境已安装，组件待完成" else "未初始化",
                 manager.componentsReady)
@@ -628,8 +662,8 @@ internal fun QqScreen(
             }, configuration.injected && configuration.qqInstalled)
             StatusLine("NapCat 进程", when {
                 napcat.running -> "运行中"
-                napcat.starting -> "启动中…"
-                else -> "已停止"
+                napcat.starting -> "启动中…（${napCatStartStepLabel(napcat.startStep)}，已用 ${napcatElapsed}s / 上限 120s）"
+                else -> "已停止" + if (napcat.lastStartDurationMs > 0L) "（上次启动 ${napcat.lastStartDurationMs / 1000}s）" else ""
             }, napcat.running)
             StatusLine("noVNC 二维码桌面", when {
                 !desktop.running -> "桌面未运行"
@@ -649,7 +683,18 @@ internal fun QqScreen(
             }
             if (manager.busy || napcat.busy || installingDeb) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(manager.phase.ifBlank { "处理中…" }, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    manager.phase.ifBlank { "处理中…" } +
+                        (if (manager.executing && manager.operationStartedAtMillis > 0L) " · 已用 ${operationElapsed}s" else ""),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (napcat.starting) {
+                    Text(
+                        "QQ 启动步骤：${napCatStartStepLabel(napcat.startStep)} · 已用 ${napcatElapsed}s（总超时 120 秒；可点下方“取消启动”）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
             Text("首次使用会先准备内置运行环境，再自动下载并校验 Linux QQ、释放 NapCat、写入 OneBot 配置并启动桌面二维码；失败可重试或手动选择本地 deb。",
@@ -663,10 +708,22 @@ internal fun QqScreen(
                         onMessage("正在启动桌面，稍后再次点击打开二维码")
                     }
                 }, Modifier.weight(1f), ActionTone.ACCENT, enabled = !manager.busy)
-                ManagerActionButton(if (napcat.running) "停止 NapCat" else "启动 NapCat", {
-                    runCatching { RuntimeService.command(context, if (napcat.running) "napcat-stop" else "napcat-start") }
-                }, Modifier.weight(1f), if (napcat.running) ActionTone.STOP else ActionTone.START,
-                    enabled = !manager.busy && configuration.injected && configuration.qqInstalled)
+                val startingNow = napcat.starting
+                ManagerActionButton(
+                    when {
+                        startingNow -> "取消启动"
+                        napcat.running -> "停止 NapCat"
+                        else -> "启动 NapCat"
+                    },
+                    { runCatching { RuntimeService.command(context, if (startingNow || napcat.running) "napcat-stop" else "napcat-start") } },
+                    Modifier.weight(1f),
+                    if (startingNow || napcat.running) ActionTone.STOP else ActionTone.START,
+                    enabled = when {
+                        startingNow -> true
+                        napcat.running -> !manager.busy
+                        else -> !manager.busy && configuration.injected && configuration.qqInstalled
+                    },
+                )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton("登录后应用账号", {
@@ -725,6 +782,9 @@ internal fun QqScreen(
                         runCatching { RuntimeService.command(context, "clear-logs", logCategory = LogCategory.NAPCAT.name) }
                         logs = ""
                     }, Modifier.weight(1f), ActionTone.STOP)
+                    ManagerActionButton("导出诊断", {
+                        diagnosticsExport.launch("astrbot-diagnostics.zip")
+                    }, Modifier.weight(1f), ActionTone.NEUTRAL)
                 }
                 Surface(
                     shape = MaterialTheme.shapes.medium,
@@ -757,6 +817,9 @@ internal fun QqScreen(
                         logs = ""
                     }, Modifier.weight(1f), ActionTone.STOP)
                 }
+                ManagerActionButton("导出诊断日志", {
+                    diagnosticsExport.launch("astrbot-diagnostics.zip")
+                }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
                 if (showLogs) {
                     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer) {
                         Text(
