@@ -472,9 +472,21 @@ class NapCatRepository(private val context: Context) {
         val server = File(program, "logs")
         server.listFiles().orEmpty().filter { it.isFile && it.length() in 1..(2 * 1024 * 1024) }
             .sortedBy { it.name }.take(4).forEach { file ->
-                append("\n[${file.name}]\n").append(SecretRedactor.redact(file.readText().takeLast(8000)))
+                append("\n[${file.name}]\n").append(SecretRedactor.redact(readLogTail(file, 8000)))
             }
-    }.takeLast(120000)
+    }.let { SecretRedactor.redact(it) }.takeLast(60000)
+
+    private fun readLogTail(file: File, maxBytes: Int): String {
+        if (file.length() <= maxBytes) return file.readText()
+        return runCatching {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(file.length() - maxBytes)
+                val bytes = ByteArray(maxBytes)
+                raf.readFully(bytes)
+                String(bytes, Charsets.UTF_8).substringAfter('\n', "")
+            }
+        }.getOrDefault("")
+    }
 
     fun uninstall() {
         setDesired(false)

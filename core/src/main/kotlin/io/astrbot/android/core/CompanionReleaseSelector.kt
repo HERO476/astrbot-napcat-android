@@ -21,5 +21,30 @@ object CompanionReleaseSelector {
 
     fun selectHighest(releases: List<CompanionReleaseCandidate>): CompanionReleaseCandidate? =
         releases.filter { !it.draft && isAppLineTag(it.tag) }
-            .maxWithOrNull { a, b -> CompanionVersion.compare(a.tag, b.tag) ?: 0 }
+            .maxWithOrNull { a, b ->
+                val versionOrder = CompanionVersion.compare(a.tag, b.tag) ?: 0
+                if (versionOrder != 0) versionOrder
+                else when {
+                    a.prerelease == b.prerelease -> 0
+                    a.prerelease -> -1 // stable release wins over prerelease with the same version
+                    else -> 1
+                }
+            }
+}
+
+/** Pagination helper for GitHub's /releases?per_page=100 endpoint. */
+object CompanionReleasePager {
+    const val PAGE_SIZE = 100
+    const val MAX_PAGES = 10
+
+    /** Returns the next page number to fetch, or null when there are no more pages. */
+    fun nextPage(linkHeader: String?, currentPage: Int, received: Int, pageSize: Int = PAGE_SIZE, maxPages: Int = MAX_PAGES): Int? {
+        if (currentPage >= maxPages) return null
+        // Link rel=next is authoritative even when the current page is short (GitHub can cap pages).
+        if (!linkHeader.isNullOrBlank()) {
+            return if (linkHeader.contains("rel=\"next\"", ignoreCase = true)) currentPage + 1 else null
+        }
+        if (received < pageSize) return null
+        return currentPage + 1
+    }
 }

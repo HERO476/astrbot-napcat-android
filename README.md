@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Ubuntu-PRoot-E95420?style=for-the-badge&amp;logo=ubuntu&amp;logoColor=white" alt="PRoot Ubuntu" />
   </p>
   <p>
-    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/latest"><img src="https://img.shields.io/badge/Version-1.5.2-3867FF?style=flat-square" alt="Version 1.5.2" /></a>
+    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.8"><img src="https://img.shields.io/badge/Version-1.0.8-3867FF?style=flat-square" alt="Version 1.0.8" /></a>
     <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&amp;logo=android&amp;logoColor=white" alt="Android 8.0 and above" />
     <img src="https://img.shields.io/badge/Architecture-ARM64-64748B?style=flat-square" alt="ARM64" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-18A978?style=flat-square" alt="MIT License" /></a>
@@ -19,7 +19,7 @@
     <a href="https://github.com/HERO476/astrbot-napcat-android/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FHERO476%2Fastrbot-napcat-android%2Fbadges%2Fapk-downloads.json&amp;style=flat-square&amp;logo=android&amp;logoColor=white" alt="所有公开版本的 APK 累计下载量" title="统计全部公开 Release 的 .apk 附件，不含源码与校验文件" /></a>
   </p>
   <p>
-    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/latest">下载 APK</a> ·
+    <a href="https://github.com/HERO476/astrbot-napcat-android/releases">下载 APK</a> ·
     <a href="#界面预览">界面预览</a> ·
     <a href="#项目架构">项目架构</a> ·
     <a href="#开始使用">开始使用</a> ·
@@ -35,7 +35,9 @@
 
 应用采用 Kotlin 与 Jetpack Compose 构建原生管理界面，支持简体中文与英文。从首页接入 QQ 官方机器人和微信官方 ClawBot，通过内置 WebView 配置 AstrBot 的模型、插件与人设；终端和任务页用于运行自行部署的 Ubuntu 程序，另提供局域网访问、SSH、Linux QQ 和 cpolar 等扩展。
 
-当前最新正式版为 **1.5.2**，修复 AstrBot 在线检查、ZIP 导入与后台更新，插件仓库默认在 App 内打开。升级影响及完整变更见[更新记录](docs/CHANGELOG.md#v152)。
+当前内测版本为 **1.0.8**（1.0.x 内测线）。
+
+> **内测说明**：1.0.x 为内测版本，当前 APK 使用临时内测证书签名，SHA-256 指纹为 `540fd117bf009b5da3085cc4b1cf40384dcd99c8dcfb2e1db387283f820d171d`，并非正式发布签名。请仅从 [Releases](https://github.com/HERO476/astrbot-napcat-android/releases) 获取内测包。
 
 ### 关于 NapCat 与 SnowLuma
 
@@ -126,7 +128,7 @@
 
 ## 开始使用
 
-1. 从 [Releases](https://github.com/HERO476/astrbot-napcat-android/releases/latest) 下载完整 APK，在 ARM64 Android 手机上安装，打开 App 完成环境初始化。
+1. 从 [Releases](https://github.com/HERO476/astrbot-napcat-android/releases) 下载完整 APK，在 ARM64 Android 手机上安装，打开 App 完成环境初始化。
 2. 在首页启动 AstrBot，等待管理后台就绪。
 3. 从首页选择 QQ 官方机器人或微信官方机器人，本机自动连接 AstrBot，无需重复输入后台密码。未绑定时直接显示二维码，用 QQ 或微信扫码授权，成功后自动保存并接入；已绑定时可重新绑定、启停或删除接入，首页同步显示绑定和运行状态。微信使用官方 ClawBot，模型和插件从首页快捷入口配置。
 4. 按“设置 → 后台运行”的引导调整手机权限，再按需使用人设、备份、SSH 和 cpolar。“设置 → 权限”提供 Shizuku 的官方离线安装包及授权入口，Android 12 及以上可分别查看本应用、全机已跟踪的后台子进程数量及有效上限，并按需调整上限；安装后仍需启动和授权 Shizuku。系统未公开的数量不会显示为 0。

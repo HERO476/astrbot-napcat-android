@@ -2,6 +2,7 @@ package io.astrbot.android
 
 import io.astrbot.android.core.CompanionVersion
 import io.astrbot.android.core.CompanionReleaseCandidate
+import io.astrbot.android.core.CompanionReleasePager
 import io.astrbot.android.core.CompanionReleaseSelector
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
@@ -298,13 +299,14 @@ data class CompanionUpdateResult(
 
 class CompanionUpdateRepository(private val context: Context) {
     val secrets = CompanionSecretStore(context)
-    private val client by lazy {
+    private val clientDelegate = lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
             .build()
     }
+    private val client by clientDelegate
     private val releasePage = "https://github.com/HERO476/astrbot-napcat-android/releases"
     private val releasesUrl = "https://api.github.com/repos/HERO476/astrbot-napcat-android/releases?per_page=100"
 
@@ -318,14 +320,27 @@ class CompanionUpdateRepository(private val context: Context) {
     }
     fun clearToken() = secrets.remove("github_token")
     fun releasePageUrl(): String = releasePage
+    /** Optional cleanup for callers that do not keep a process-lifetime repository instance. */
+    fun close() {
+        if (!clientDelegate.isInitialized()) return
+        runCatching { client.dispatcher.executorService.shutdown() }
+        runCatching { client.connectionPool.evictAll() }
+    }
 
     suspend fun check(): CompanionUpdateResult = withContext(Dispatchers.IO) {
+        val fetcher = CompanionReleaseFetcher(
+            client = client,
+            releasesUrl = releasesUrl,
+            releasePage = releasePage,
+            currentVersion = BuildConfig.VERSION_NAME,
+            userAgent = "Companion/${BuildConfig.VERSION_NAME}",
+        )
         try {
             val token = token()?.trim()?.takeIf { it.isNotBlank() }
-            val first = fetchRelease(token)
+            val first = fetcher.fetch(token)
             if (token != null && first.httpCode == 401) {
                 // A stale token must not block public update checks; fall back to anonymous once.
-                val anonymous = fetchRelease(null)
+                val anonymous = fetcher.fetch(null)
                 anonymous.copy(
                     message = if (anonymous.state == "error") {
                         "GitHub Token 无效（HTTP 401），已尝试匿名检查但仍失败：${anonymous.message}"
@@ -344,85 +359,6 @@ class CompanionUpdateRepository(private val context: Context) {
             errorResult("检查更新失败：网络不可用或超时（${io.message ?: "网络不可用"}）")
         } catch (t: Throwable) {
             errorResult("检查更新失败：${t.message ?: t.javaClass.simpleName}")
-        }
-    }
-
-    private fun fetchRelease(authToken: String?): CompanionUpdateResult {
-        val now = System.currentTimeMillis()
-        val builder = Request.Builder().url(releasesUrl)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "Companion/${BuildConfig.VERSION_NAME}")
-        if (!authToken.isNullOrBlank()) builder.header("Authorization", "Bearer $authToken")
-        return client.newCall(builder.build()).execute().use { response ->
-            val code = response.code
-            if (code == 401) {
-                return@use CompanionUpdateResult("error", "GitHub 返回 HTTP 401：Token 无效或已过期", releaseUrl = releasePage,
-                    checkedAtMillis = now, httpCode = code)
-            }
-            if (code == 403 || code == 429) {
-                val remaining = response.header("X-RateLimit-Remaining")
-                val reset = response.header("X-RateLimit-Reset")?.toLongOrNull()
-                val retryAfter = response.header("Retry-After")?.toLongOrNull()
-                val limited = code == 429 || remaining == "0" || retryAfter != null
-                val waitText = when {
-                    retryAfter != null -> "，请 ${retryAfter} 秒后重试"
-                    reset != null && reset * 1000L > now -> "，约 ${((reset * 1000L - now) / 60000L).coerceAtLeast(1)} 分钟后重置"
-                    else -> ""
-                }
-                val message = if (limited) {
-                    "GitHub API 限流（HTTP $code）$waitText；可稍后重试，或填写 Token 提高限额"
-                } else {
-                    "GitHub 返回 HTTP $code：无权限或仓库不可访问，可打开发布页查看"
-                }
-                return@use CompanionUpdateResult("error", message, releaseUrl = releasePage,
-                    checkedAtMillis = now, httpCode = code, rateLimited = limited)
-            }
-            if (code == 404) {
-                return@use CompanionUpdateResult("error", "检查更新失败：仓库或 Release 不存在（HTTP 404）",
-                    releaseUrl = releasePage, checkedAtMillis = now, httpCode = code)
-            }
-            if (!response.isSuccessful) {
-                return@use CompanionUpdateResult("error", "检查更新失败：HTTP $code", releaseUrl = releasePage,
-                    checkedAtMillis = now, httpCode = code)
-            }
-            val array = runCatching { org.json.JSONArray(response.body?.string().orEmpty()) }.getOrNull()
-                ?: return@use CompanionUpdateResult("error", "无法解析 GitHub Release 列表", releaseUrl = releasePage,
-                    checkedAtMillis = now, httpCode = code)
-            val candidates = (0 until array.length()).mapNotNull { index ->
-                val json = array.optJSONObject(index) ?: return@mapNotNull null
-                CompanionReleaseCandidate(
-                    tag = json.optString("tag_name").trim(),
-                    name = json.optString("name").trim(),
-                    notes = json.optString("body").take(8000),
-                    url = json.optString("html_url").ifBlank { releasePage },
-                    prerelease = json.optBoolean("prerelease", false),
-                    draft = json.optBoolean("draft", false),
-                )
-            }
-            // GitHub's "latest" marker currently points at legacy v1.5.2-napcat-home-10056;
-            // ignore it and choose the highest release from the App's own v1.0.x line.
-            val best = CompanionReleaseSelector.selectHighest(candidates)
-                ?: return@use CompanionUpdateResult(
-                    "error",
-                    "未找到 1.0.x 版本线的 Release（已忽略 legacy tag 与 draft）；可打开发布页查看",
-                    releaseUrl = releasePage,
-                    checkedAtMillis = now,
-                    httpCode = code,
-                )
-            val tag = best.tag
-            val name = best.name.ifBlank { tag }
-            val hasUpdate = CompanionVersion.isNewer(tag, BuildConfig.VERSION_NAME)
-            CompanionUpdateResult(
-                state = if (hasUpdate) "update_available" else "up_to_date",
-                message = if (hasUpdate) "发现新版本 $tag" else "当前已是最新版本（${tag.ifBlank { BuildConfig.VERSION_NAME }}）",
-                hasUpdate = hasUpdate,
-                latestVersion = tag.takeIf { it.isNotBlank() },
-                latestName = name.takeIf { it.isNotBlank() },
-                notes = best.notes,
-                releaseUrl = best.url,
-                checkedAtMillis = now,
-                httpCode = code,
-            )
         }
     }
 

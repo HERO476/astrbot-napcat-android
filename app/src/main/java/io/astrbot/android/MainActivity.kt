@@ -101,7 +101,7 @@ private fun CompanionRoot(activity: MainActivity) {
 
     val providerRepo = remember { CompanionProviderRepository(context) }
     val personaRepo = remember { CompanionPersonaRepository(context) }
-    val updateRepo = remember { CompanionUpdateRepository(context) }
+    val updateRepo = remember { CompanionUpdateRuntime.repository(context) }
     val providerState by providerRepo.snapshot.collectAsStateWithLifecycle()
     val updateState by CompanionUpdateRuntime.state.collectAsStateWithLifecycle()
     val rootScope = rememberCoroutineScope()

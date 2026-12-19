@@ -7,6 +7,7 @@ import io.astrbot.android.BuildConfig
 import io.astrbot.android.CompanionUpdateRepository
 import io.astrbot.android.CompanionUpdateResult
 import io.astrbot.android.core.CompanionUpdateNormalizer
+import io.astrbot.android.core.UpdateCheckRunner
 import io.astrbot.android.core.UpdateCheckSchedule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -55,6 +56,7 @@ object CompanionUpdateRuntime {
     val state: StateFlow<CompanionUpdateUiState> = _state
     private val lock = Any()
     @Volatile private var appContext: Context? = null
+    @Volatile private var sharedRepository: CompanionUpdateRepository? = null
 
     /** Called from Application.onCreate; loads persisted state and starts a non-blocking due check. */
     fun initialize(context: Context) {
@@ -76,15 +78,14 @@ object CompanionUpdateRuntime {
         if (enabled) scope.launch { runCatching { checkIfDue(app, auto = true) } }
     }
 
-    /** Manual checks always run, bypassing the 24h throttle, and never throw. */
+    /** Manual checks always run, bypassing the 24h throttle, and never leave checking stuck on cancel. */
     suspend fun manualCheck(context: Context): CompanionUpdateResult = mutex.withLock {
         val app = context.applicationContext
-        val now = System.currentTimeMillis()
-        prefs(app).edit().putLong(KEY_ATTEMPT, now).apply()
-        _state.update { it.copy(checking = true, lastAttemptAtMillis = now) }
-        val result = performCheck(app)
-        persistResult(app, result, now)
-        result
+        UpdateCheckRunner.run(
+            onChecking = { checking -> _state.update { it.copy(checking = checking) } },
+            perform = { performCheck(app) },
+            commit = { result -> persistResult(app, result, System.currentTimeMillis()) },
+        )
     }
 
     /** Background/day throttle; returns null when disabled or within 24 hours of the last attempt. */
@@ -97,16 +98,16 @@ object CompanionUpdateRuntime {
         if (auto && !UpdateCheckSchedule.isDue(current.lastAttemptAtMillis, now, current.autoCheckEnabled)) {
             return@withLock null
         }
-        prefs(app).edit().putLong(KEY_ATTEMPT, now).apply()
-        _state.update { it.copy(checking = true, lastAttemptAtMillis = now) }
-        val result = performCheck(app)
-        persistResult(app, result, now)
-        result
+        UpdateCheckRunner.run(
+            onChecking = { checking -> _state.update { it.copy(checking = checking) } },
+            perform = { performCheck(app) },
+            commit = { result -> persistResult(app, result, System.currentTimeMillis()) },
+        )
     }
 
     fun releaseUrl(context: Context, preferred: String? = null): String =
         preferred?.takeIf { it.isNotBlank() } ?: _state.value.result?.releaseUrl?.takeIf { it.isNotBlank() }
-        ?: CompanionUpdateRepository(context.applicationContext).releasePageUrl()
+        ?: repository(context.applicationContext).releasePageUrl()
 
     fun openReleasePage(context: Context, preferred: String? = null): Boolean = runCatching {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl(context, preferred))).apply {
@@ -115,16 +116,23 @@ object CompanionUpdateRuntime {
         context.applicationContext.startActivity(intent)
     }.isSuccess
 
+    internal fun repository(context: Context): CompanionUpdateRepository {
+        val app = context.applicationContext
+        return sharedRepository ?: synchronized(lock) {
+            sharedRepository ?: CompanionUpdateRepository(app).also { sharedRepository = it }
+        }
+    }
+
     private suspend fun performCheck(app: Context): CompanionUpdateResult {
         return try {
-            CompanionUpdateRepository(app).check()
+            repository(app).check()
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (t: Throwable) {
             CompanionUpdateResult(
                 state = "error",
                 message = "检查更新失败：${t.message ?: t.javaClass.simpleName}",
-                releaseUrl = CompanionUpdateRepository(app).releasePageUrl(),
+                releaseUrl = repository(app).releasePageUrl(),
                 checkedAtMillis = System.currentTimeMillis(),
             )
         }
@@ -164,21 +172,34 @@ object CompanionUpdateRuntime {
         val latestVersion = p.getString(KEY_LATEST_VERSION, null)
         val result = if (stateValue != null) {
             val storedMessage = p.getString(KEY_MESSAGE, "").orEmpty()
-            val normalized = CompanionUpdateNormalizer.normalize(stateValue, storedMessage, latestVersion, BuildConfig.VERSION_NAME)
-            if (normalized?.changed == true) {
-                // The App was upgraded past the previously advertised release: refresh stale state/message.
-                p.edit().putString(KEY_STATE, normalized.state).putString(KEY_MESSAGE, normalized.message)
-                    .putBoolean(KEY_HAS_UPDATE, false).apply()
+            val record = CompanionUpdateNormalizer.normalizeRecord(
+                storedState = stateValue,
+                storedMessage = storedMessage,
+                latestVersion = latestVersion,
+                currentVersion = BuildConfig.VERSION_NAME,
+                storedNotes = p.getString(KEY_NOTES, null),
+                storedReleaseUrl = p.getString(KEY_RELEASE_URL, null),
+            )
+            if (record?.changed == true) {
+                // Refresh stale state/message and drop old notes/release URL on the first and every
+                // subsequent up_to_date launch so update details cannot come back after an upgrade.
+                val editor = p.edit()
+                    .putString(KEY_STATE, record.state)
+                    .putString(KEY_MESSAGE, record.message)
+                    .putBoolean(KEY_HAS_UPDATE, record.hasUpdate)
+                if (record.notes == null) editor.remove(KEY_NOTES) else editor.putString(KEY_NOTES, record.notes)
+                if (record.releaseUrl.isBlank()) editor.remove(KEY_RELEASE_URL) else editor.putString(KEY_RELEASE_URL, record.releaseUrl)
+                editor.apply()
             }
             val http = p.getInt(KEY_HTTP_CODE, -1).takeIf { it > 0 }
             CompanionUpdateResult(
-                state = normalized?.state ?: stateValue,
-                message = normalized?.message ?: storedMessage,
-                hasUpdate = normalized?.hasUpdate == true,
+                state = record?.state ?: stateValue,
+                message = record?.message ?: storedMessage,
+                hasUpdate = record?.hasUpdate == true,
                 latestVersion = latestVersion,
                 latestName = p.getString(KEY_LATEST_NAME, null),
-                notes = if (normalized?.changed == true) null else p.getString(KEY_NOTES, null),
-                releaseUrl = p.getString(KEY_RELEASE_URL, "").orEmpty(),
+                notes = record?.notes,
+                releaseUrl = record?.releaseUrl.orEmpty(),
                 checkedAtMillis = lastChecked,
                 httpCode = http,
                 rateLimited = p.getBoolean(KEY_RATE_LIMITED, false),

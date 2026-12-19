@@ -510,9 +510,23 @@ class DesktopRepository(private val context: Context) {
         append(RuntimeStore.log(context, LogCategory.DESKTOP).tail())
         listOf("xvfb", "fluxbox", "vnc", "novnc").forEach { name ->
             val file = File(directory, "logs/$name.log")
-            if (file.isFile && file.length() <= 2 * 1024 * 1024) append("\n[$name]\n").append(file.readText().takeLast(12000))
+            if (file.isFile && file.length() <= 2 * 1024 * 1024) {
+                append("\n[$name]\n").append(SecretRedactor.redact(readLogTail(file, 8000)))
+            }
         }
-    }.takeLast(120000)
+    }.let { SecretRedactor.redact(it) }.takeLast(60000)
+
+    private fun readLogTail(file: File, maxBytes: Int): String {
+        if (file.length() <= maxBytes) return file.readText()
+        return runCatching {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(file.length() - maxBytes)
+                val bytes = ByteArray(maxBytes)
+                raf.readFully(bytes)
+                String(bytes, Charsets.UTF_8).substringAfter('\n', "")
+            }
+        }.getOrDefault("")
+    }
 
     companion object {
         const val GUEST = "/manager/extensions/desktop"

@@ -80,9 +80,16 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
         monitor = scope.launch(Dispatchers.IO) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
             var lastSummary = ""
+            var displayReady = false
+            var tick = 0
             while (isActive && process === owned && owned.process.isAlive) {
-                val displayReady = File(runtime.rootfs, "tmp/.X11-unix/X20").exists() ||
-                    File(runtime.rootfs, "tmp/.X20-lock").exists()
+                // Probe Xvfb live instead of trusting stale X20-lock/socket files.
+                if (!displayReady || tick % 5 == 0) {
+                    displayReady = runCatching {
+                        runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
+                            "/usr/bin/xdpyinfo", "-display", ":20", timeoutSeconds = 3).exitCode == 0
+                    }.getOrDefault(false)
+                }
                 val vncReady = runCatching {
                     Socket().use { it.connect(InetSocketAddress("127.0.0.1", 5920), 600); true }
                 }.getOrDefault(false)
@@ -96,6 +103,7 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
                 }
                 if (process === owned) DesktopStore.state.update { it.copy(webUiReady = ready, vncReady = vncReady,
                     error = if (ready) null else if (System.nanoTime() > deadline) AppText.get(R.string.desktop_unavailable) else null) }
+                tick++
                 delay(1000)
             }
             lifecycle.withLock {

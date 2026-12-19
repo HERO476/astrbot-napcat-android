@@ -317,7 +317,14 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                         backupLimitCount: Int = 0, backupLimitMiB: Int = 0,
                         sshPort: Int = 8022, sshLan: Boolean = false, sshPassword: String? = null,
                         terminalSessionId: Long? = null, desktopLan: Boolean = false, desktopLanPort: Int = 6082, backupSelectionMask: Int = 1, logCategory: String? = null,
-                        taskId: String? = null, taskName: String? = null, taskDirectory: String? = null, taskCommand: String? = null) = commands.withLock {
+                        taskId: String? = null, taskName: String? = null, taskDirectory: String? = null, taskCommand: String? = null) {
+        // Stop must bypass operationLock so it can cancel an in-flight NapCat start whose
+        // long display/window wait holds the lock.
+        if (action == "napcat-stop") {
+            stopNapCatImmediately()
+            return
+        }
+        commands.withLock {
         val diagnosticSnapshot = RuntimeStore.state.value
         val dashboardUpdates = if (action == "update-from-dashboard") DashboardUpdates(context) else null
         val dashboardTask = dashboardUpdates?.running(updateId)
@@ -923,6 +930,18 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 updateState { it.copy(executing = false, phase = if (readOnlyCheck) diagnosticSnapshot.phase else it.phase) }
                 event(AppText.get(R.string.ui_finished_072d2, action))
             }
+        }
+        }
+    }
+
+    private suspend fun stopNapCatImmediately() {
+        NapCatStore.state.update { it.copy(busy = true, error = null) }
+        try {
+            napcatRepository.setDesired(false)
+            napcat.stop()
+            napcat.refresh()
+        } finally {
+            NapCatStore.state.update { it.copy(busy = false) }
         }
     }
 

@@ -16,7 +16,10 @@ import androidx.activity.OnBackPressedCallback
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import io.astrbot.android.core.LocalEndpoint
+import io.astrbot.android.core.SecretRedactor
 import io.astrbot.android.runtime.DesktopRepository
 import io.astrbot.android.runtime.DesktopStore
 import io.astrbot.android.runtime.LogCategory
@@ -49,6 +52,8 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private var failureDetail = ""
     private var noVncState = "loading"
     private var noVncDetail = ""
+    private var webMessagesSupported = false
+    private var diagnosticsLoading = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -120,12 +125,36 @@ class DesktopWebUiActivity : LocalizedActivity() {
             settings.allowContentAccess = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             isVerticalScrollBarEnabled = false; isHorizontalScrollBarEnabled = false
-            addJavascriptInterface(object {
-                @JavascriptInterface
-                fun onState(state: String, detail: String) {
-                    runOnUiThread { handleNoVncState(state, detail) }
+            webMessagesSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+            if (webMessagesSupported) {
+                WebViewCompat.addWebMessageListener(this, "CompanionNoVnc", setOf(endpoint.origin)) { _, message, sourceOrigin, isMainFrame, _ ->
+                    if (isMainFrame && endpoint.acceptsNavigation(sourceOrigin.toString())) {
+                        val data = message.data
+                        if (data != null && data.length <= 512) {
+                            val json = runCatching { org.json.JSONObject(data) }.getOrNull()
+                            if (json != null) {
+                                val state = json.optString("state")
+                                val detail = json.optString("detail")
+                                runOnUiThread {
+                                    val current = this@DesktopWebUiActivity.webView.url.orEmpty()
+                                    if (endpoint.acceptsNavigation(current)) handleNoVncState(state, detail)
+                                }
+                            }
+                        }
+                    }
                 }
-            }, "CompanionNoVnc")
+            } else {
+                addJavascriptInterface(object {
+                    @JavascriptInterface
+                    fun onState(state: String, detail: String, origin: String, topFrame: Boolean) {
+                        if (!topFrame || origin != endpoint.origin) return
+                        runOnUiThread {
+                            val current = this@DesktopWebUiActivity.webView.url.orEmpty()
+                            if (endpoint.acceptsNavigation(current)) handleNoVncState(state, detail)
+                        }
+                    }
+                }, "CompanionNoVnc")
+            }
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                     if (endpoint.acceptsNavigation(request.url.toString())) return false
@@ -231,6 +260,9 @@ class DesktopWebUiActivity : LocalizedActivity() {
                 failure = false; failureDetail = ""; connectDeadline?.cancel()
                 if (progress.visibility == View.VISIBLE) progress.visibility = View.GONE
             }
+            "empty" -> {
+                failure = false; failureDetail = ""
+            }
             "error" -> showFailure("noVNC 连接失败：${detail.take(180).ifBlank { "未知错误" }}")
             "auth", "connecting", "loading" -> Unit
         }
@@ -246,7 +278,16 @@ class DesktopWebUiActivity : LocalizedActivity() {
         view.evaluateJavascript("""
             (() => {
                 const password = ${org.json.JSONObject.quote(password)};
-                const report = (state, detail) => { try { CompanionNoVnc.onState(state, detail || ''); } catch (_) {} };
+                const report = (state, detail) => {
+                    if (window.top !== window) return;
+                    try {
+                        if (window.CompanionNoVnc && typeof window.CompanionNoVnc.postMessage === 'function') {
+                            window.CompanionNoVnc.postMessage(JSON.stringify({state, detail: detail || ''}));
+                        } else if (window.CompanionNoVnc && typeof window.CompanionNoVnc.onState === 'function') {
+                            window.CompanionNoVnc.onState(state, detail || '', window.location.origin, true);
+                        }
+                    } catch (_) {}
+                };
                 if (window.__companionNoVncTimer) clearInterval(window.__companionNoVncTimer);
                 window.__companionNoVncAuthSince = 0;
                 const fill = () => {
@@ -275,9 +316,26 @@ class DesktopWebUiActivity : LocalizedActivity() {
                         }
                         window.__companionNoVncAuthSince = 0;
                         const canvas = document.querySelector('canvas');
-                        const connected = canvas && canvas.width > 0 && canvas.height > 0 &&
-                            canvas.offsetWidth > 0 && canvas.offsetHeight > 0;
-                        if (connected) { report('connected', ''); return; }
+                        if (canvas && canvas.width > 0 && canvas.height > 0 &&
+                            canvas.offsetWidth > 0 && canvas.offsetHeight > 0) {
+                            let hasFrame = false;
+                            try {
+                                const probe = document.createElement('canvas');
+                                probe.width = 32; probe.height = 32;
+                                const ctx = probe.getContext('2d', {willReadFrequently: true});
+                                ctx.drawImage(canvas, 0, 0, 32, 32);
+                                const data = ctx.getImageData(0, 0, 32, 32).data;
+                                let lit = 0;
+                                for (let i = 0; i < data.length; i += 4) {
+                                    if (data[i + 3] > 0 && (data[i] + data[i + 1] + data[i + 2]) > 18) {
+                                        if (++lit >= 6) { hasFrame = true; break; }
+                                    }
+                                }
+                            } catch (_) { hasFrame = false; }
+                            if (hasFrame) { report('connected', ''); return; }
+                            report('empty', '画面尚未渲染，请稍候或点击重试');
+                            return;
+                        }
                         const status = document.getElementById('noVNC_status');
                         report('connecting', ((status && status.textContent) || '正在连接 VNC 桌面').trim().slice(0, 140));
                     } catch (e) {
@@ -296,7 +354,12 @@ class DesktopWebUiActivity : LocalizedActivity() {
         connectDeadline = lifecycleScope.launch {
             delay(25000)
             if (!failure && noVncState != "connected") {
-                showFailure("noVNC 连接超时：页面已加载但未建立 VNC 连接（${noVncDetail.ifBlank { noVncState }}）")
+                val message = if (noVncState == "empty") {
+                    "noVNC 已连接，但画面尚未渲染（等待超时），请点击重试"
+                } else {
+                    "noVNC 连接超时：页面已加载但未建立 VNC 连接（${noVncDetail.ifBlank { noVncState }}）"
+                }
+                showFailure(message)
             }
         }
     }
@@ -354,6 +417,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
         val state = DesktopStore.state.value
         val napcat = NapCatStore.state.value
         val busy = state.busy || napcat.busy
+        val desktopStarting = state.running && !state.webUiReady && state.error == null
         val shouldShow = !state.configuration.installed || !state.running || !state.webUiReady || state.error != null ||
             failure || noVncState != "connected" || !napcat.running
         recovery.visibility = if (shouldShow) View.VISIBLE else View.GONE
@@ -361,10 +425,12 @@ class DesktopWebUiActivity : LocalizedActivity() {
             !state.configuration.installed -> AppText.get(R.string.desktop_install_first)
             !state.running -> AppText.get(R.string.ui_stopped)
             state.error != null -> "${AppText.get(R.string.desktop_unavailable)}（${state.error}）"
-            !state.webUiReady -> "桌面服务启动中：等待 Xvfb / x11vnc 5920 / noVNC 6081 全部就绪…"
+            desktopStarting -> "桌面启动中：等待 Xvfb / x11vnc 5920 / noVNC 6081 全部就绪…"
+            !state.webUiReady -> "等待桌面服务就绪…"
             failure -> failureDetail.ifBlank { AppText.get(R.string.desktop_unavailable) }
             noVncState == "error" -> "noVNC 连接失败：${noVncDetail.ifBlank { "未知错误" }}"
             noVncState == "auth" -> "正在自动填写 VNC 密码…"
+            noVncState == "empty" -> "noVNC 已连接，画面尚未渲染…请稍候或点击重试"
             noVncState != "connected" -> "noVNC 连接中… ${noVncDetail}".trim()
             !napcat.running -> if (napcat.error != null) "QQ 未运行：${napcat.error}\n桌面可能为空白，请点击重试重启 QQ。"
                 else "QQ 尚未运行或登录窗口未显示，桌面可能为空白。请点击重试启动 QQ。"
@@ -372,17 +438,20 @@ class DesktopWebUiActivity : LocalizedActivity() {
         }
         retry.text = when {
             !state.running -> AppText.get(R.string.desktop_start)
+            desktopStarting -> "桌面启动中"
+            state.error != null -> "重启桌面"
             !state.webUiReady -> "等待桌面就绪"
             !napcat.running -> "启动 QQ"
             else -> AppText.get(R.string.ui_refresh)
         }
-        retry.isEnabled = state.configuration.installed && !busy && !state.paused
+        retry.isEnabled = state.configuration.installed && !busy && !state.paused && !desktopStarting
         statusText.text = buildString {
             append("noVNC: ")
             append(when (noVncState) {
                 "connected" -> "已连接"
                 "auth" -> "认证中"
                 "error" -> "连接失败"
+                "empty" -> "已连接（画面未渲染）"
                 else -> if (state.webUiReady) "连接中" else "等待桌面"
             })
             append(" · QQ: "); append(if (napcat.running) "运行中" else "未运行")
@@ -391,24 +460,42 @@ class DesktopWebUiActivity : LocalizedActivity() {
     }
 
     private fun showDiagnostics() {
-        val desktopLogs = runCatching { DesktopRepository(this).diagnosticTail() }.getOrDefault("")
-        val napcatLogs = runCatching { NapCatRepository(this).diagnosticTail() }.getOrDefault("")
-        val logs = buildString {
-            append("noVNC 状态: "); append(noVncState); if (noVncDetail.isNotBlank()) { append(" · "); append(noVncDetail) }
-            append("\n"); append(desktopLogs); append("\n"); append(napcatLogs)
-        }.takeLast(8000)
-        android.app.AlertDialog.Builder(this)
-            .setTitle("二维码诊断日志")
-            .setMessage(logs.ifBlank { "暂无日志" })
-            .setPositiveButton("关闭", null)
-            .setNeutralButton("复制") { _, _ ->
-                runCatching {
-                    (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                        .setPrimaryClip(ClipData.newPlainText("diagnostics", logs))
-                    toast(this, "已复制诊断日志")
-                }
+        if (diagnosticsLoading) return
+        diagnosticsLoading = true
+        logsButton.isEnabled = false
+        val state = noVncState
+        val detail = noVncDetail
+        lifecycleScope.launch {
+            val logs = withContext(Dispatchers.IO) {
+                val desktopLogs = runCatching { DesktopRepository(this@DesktopWebUiActivity).diagnosticTail() }.getOrDefault("")
+                val napcatLogs = runCatching { NapCatRepository(this@DesktopWebUiActivity).diagnosticTail() }.getOrDefault("")
+                limitUtf8(SecretRedactor.redact(buildString {
+                    append("noVNC 状态: "); append(state); if (detail.isNotBlank()) { append(" · "); append(detail) }
+                    append("\n"); append(desktopLogs); append("\n"); append(napcatLogs)
+                }), 32 * 1024)
             }
-            .show()
+            diagnosticsLoading = false
+            logsButton.isEnabled = true
+            if (isFinishing || isDestroyed) return@launch
+            android.app.AlertDialog.Builder(this@DesktopWebUiActivity)
+                .setTitle("二维码诊断日志")
+                .setMessage(logs.ifBlank { "暂无日志" })
+                .setPositiveButton("关闭", null)
+                .setNeutralButton("复制") { _, _ ->
+                    runCatching {
+                        (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                            .setPrimaryClip(ClipData.newPlainText("diagnostics", logs))
+                        toast(this@DesktopWebUiActivity, "已复制诊断日志")
+                    }
+                }
+                .show()
+        }
+    }
+
+    private fun limitUtf8(text: String, maxBytes: Int): String {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maxBytes) return text
+        return String(bytes, bytes.size - maxBytes, maxBytes, Charsets.UTF_8)
     }
 
     private fun log(line: String) {

@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Ubuntu-PRoot-E95420?style=for-the-badge&amp;logo=ubuntu&amp;logoColor=white" alt="PRoot Ubuntu" />
   </p>
   <p>
-    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/latest"><img src="https://img.shields.io/badge/Version-1.5.2-3867FF?style=flat-square" alt="Version 1.5.2" /></a>
+    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.8"><img src="https://img.shields.io/badge/Version-1.0.8-3867FF?style=flat-square" alt="Version 1.0.8" /></a>
     <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&amp;logo=android&amp;logoColor=white" alt="Android 8.0 and above" />
     <img src="https://img.shields.io/badge/Architecture-ARM64-64748B?style=flat-square" alt="ARM64" />
     <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-18A978?style=flat-square" alt="MIT License" /></a>
@@ -19,7 +19,7 @@
     <a href="https://github.com/HERO476/astrbot-napcat-android/releases"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FHERO476%2Fastrbot-napcat-android%2Fbadges%2Fapk-downloads.json&amp;style=flat-square&amp;logo=android&amp;logoColor=white" alt="APK downloads across all public releases" title="Counts .apk assets across all public releases; excludes source archives and checksum files" /></a>
   </p>
   <p>
-    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/latest">Download APK</a> ·
+    <a href="https://github.com/HERO476/astrbot-napcat-android/releases">Download APK</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#getting-started">Getting started</a> ·
@@ -35,7 +35,9 @@
 
 Built with Kotlin and Jetpack Compose, the app provides native management in Simplified Chinese and English. Connect QQ official bots and official WeChat ClawBot from Home, and use the embedded AstrBot WebUI for models, plugins and personas. Terminal and Tasks run user-deployed Ubuntu programs; optional extensions include LAN access, SSH, Linux QQ and cpolar.
 
-The latest stable release is **1.5.2**. It fixes AstrBot update checks, ZIP imports, and dashboard updates. Plugin repository links now open in the app by default. See the [changelog (Chinese)](CHANGELOG.md#v152) for details.
+The current internal-test version is **1.0.8** (the 1.0.x test line).
+
+> **Internal test notice**: 1.0.x builds are signed with a temporary internal-test certificate, SHA-256 `540fd117bf009b5da3085cc4b1cf40384dcd99c8dcfb2e1db387283f820d171d`, not a production release certificate. Download test builds only from [Releases](https://github.com/HERO476/astrbot-napcat-android/releases).
 
 ### About NapCat and SnowLuma
 
@@ -130,7 +132,7 @@ The native app manages the interface, foreground tasks and local processes. Astr
 
 ## Getting started
 
-1. Download the full APK from [Releases](https://github.com/HERO476/astrbot-napcat-android/releases/latest), install it on an ARM64 Android device, then open the app and initialize the environment.
+1. Download the full APK from [Releases](https://github.com/HERO476/astrbot-napcat-android/releases), install it on an ARM64 Android device, then open the app and initialize the environment.
 2. Start **AstrBot** on Home and wait for its dashboard to become ready.
 3. Choose **QQ Official Bot** or **WeChat Official Bot** on Home. The app connects to local AstrBot without another dashboard password. An unbound platform displays its QR code immediately. Scan with QQ or WeChat; successful authorization is saved and connected automatically. Existing connections support rebinding, enable/disable and removal; Home shows binding and adapter status. WeChat uses official ClawBot authorization. Use Home shortcuts for models and plugins.
 4. Follow **Settings → Background running** to adjust device permissions, then configure personas, backups, SSH and cpolar as needed. **Settings → Permissions** provides an official offline Shizuku installer. On Android 12 and later, it separately displays tracked child process counts for this app and the device, plus the effective limit, which you can adjust if needed. Unavailable counts are never reported as zero. Start and authorize Shizuku after installation.
