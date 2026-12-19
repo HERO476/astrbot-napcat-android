@@ -627,9 +627,10 @@ internal fun QqScreen(
         while (isActive) {
             configuration = withContext(Dispatchers.IO) { runCatching { repo.configuration() }.getOrDefault(configuration) }
             if (configuration.programInstalled) {
-                probe = withContext(Dispatchers.IO) {
-                    runCatching { repo.probe(queryLogin = tick % 3 == 0) }.getOrNull() ?: probe
+                val next = withContext(Dispatchers.IO) {
+                    runCatching { repo.probe(queryLogin = false) }.getOrNull()
                 }
+                if (next != null) probe = next
             }
             if (logsVisible) logs = withContext(Dispatchers.IO) { runCatching { repo.diagnosticTail() }.getOrDefault("") }
             tick++
@@ -646,7 +647,8 @@ internal fun QqScreen(
         }
     }
 
-    val account = napcat.onlineUin ?: probe.onlineUin
+    // Same authoritative online state source as the home page (NapCatEngine monitorLoop).
+    val account = napcat.onlineUin
     val controls: @Composable () -> Unit = {
         val errorText = if (napcat.starting) null else (napcat.error ?: manager.error)
         errorText?.let { ManagerNotice("QQ 接管错误", it.take(260), true) {} }
@@ -674,15 +676,21 @@ internal fun QqScreen(
             }, desktop.webUiReady)
             StatusLine("QQ 登录", when {
                 !account.isNullOrBlank() -> "已登录 · $account"
-                napcat.running -> "等待扫码登录"
+                napcat.running && napcat.qrScanned -> "已扫码，请在手机 QQ 上确认登录…"
+                napcat.running && napcat.qrExpired -> "二维码已过期，请点“刷新二维码”"
+                napcat.running -> "等待扫码登录（NapCat.Shell 无窗口模式，二维码只在 App 页显示）"
                 else -> "未登录"
             }, !account.isNullOrBlank())
             StatusLine("登录二维码", when {
+                !account.isNullOrBlank() -> "已登录"
+                napcat.qrExpired -> "已过期，请点“刷新二维码”重新生成"
+                napcat.qrScanned -> "已被扫描，等待手机 QQ 确认"
                 napcat.qrCodeReady -> "已生成（点“打开二维码桌面”查看）"
+                napcat.running -> "正在生成 / 等待 cache/qrcode.png…"
                 napcat.webUiListening -> "NapCat 服务已监听，等待二维码生成…"
                 napcat.starting -> "生成中（${napCatStartStepLabel(napcat.startStep)}）"
                 else -> "未生成"
-            }, napcat.qrCodeReady)
+            }, napcat.qrCodeReady && !napcat.qrExpired)
             StatusLine("OneBot 反向 WS", if (napcat.astrBotPlatform) "已写入 AstrBot 配置" else "未配置", napcat.astrBotPlatform)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PortChip("OneBot 3001", probe.oneBotListening || napcat.oneBotListening)
@@ -733,18 +741,23 @@ internal fun QqScreen(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                ManagerActionButton("刷新二维码", {
+                    runCatching { RuntimeService.command(context, "napcat-refresh-qr") }
+                        .onFailure { onMessage(it.message ?: "刷新二维码失败") }
+                }, Modifier.weight(1f), ActionTone.RESTART,
+                    enabled = !manager.busy && configuration.injected && napcat.running && account.isNullOrBlank())
                 ManagerActionButton("重启 QQ 窗口", {
                     runCatching { RuntimeService.command(context, "napcat-restart") }
                 }, Modifier.weight(1f), ActionTone.RESTART, enabled = !manager.busy && configuration.injected && configuration.qqInstalled)
-                ManagerActionButton(if (directQqBusy) "正在启动 QQ…" else "直接启动 QQ（不注入）", {
-                    directQqBusy = true
-                    runCatching { RuntimeService.command(context, "napcat-direct-qq") }
-                        .onFailure { onMessage(it.message ?: "直接启动 QQ 失败") }
-                    onMessage("正在打开桌面 QQ 登录窗口（不注入 NapCat）")
-                    scope.launch { delay(800); directQqBusy = false }
-                }, Modifier.weight(1f), ActionTone.NEUTRAL,
-                    enabled = !manager.busy && configuration.qqInstalled && !directQqBusy)
             }
+            ManagerActionButton(if (directQqBusy) "正在启动 QQ…" else "直接启动 QQ（不注入）", {
+                directQqBusy = true
+                runCatching { RuntimeService.command(context, "napcat-direct-qq") }
+                    .onFailure { onMessage(it.message ?: "直接启动 QQ 失败") }
+                onMessage("已切到桌面 QQ 登录（不注入 NapCat）；直接 QQ 与 NapCat 的 HOME 独立、登录态不共享，切回 NapCat 后仍需在二维码页重新扫码")
+                scope.launch { delay(800); directQqBusy = false }
+            }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL,
+                enabled = !manager.busy && configuration.qqInstalled && !directQqBusy)
             if (!configuration.injected && configuration.qqInstalled) {
                 ManagerActionButton("重新注入 NapCat 并启动", {
                     runCatching { RuntimeService.command(context, "napcat-reinject") }
@@ -781,9 +794,12 @@ internal fun QqScreen(
             }
         }
         ManagerSection("QQ 接管帮助") {
-            Text("NapCat.Shell 为无窗口模式：登录二维码保存在本机 cache/qrcode.png 并由二维码页展示；" +
-                "若注入失败可用“直接启动 QQ（不注入）”先显示官方 QQ 登录窗口，再点“重新注入 NapCat 并启动”。" +
-                "失败后点“导出诊断日志”可获取启动命令、QQ 输出、进程树、窗口树、端口探测与 NapCat 日志。",
+            Text("NapCat.Shell 为无窗口模式：Ubuntu 桌面不会出现 QQ 登录窗口，登录二维码保存为 cache/qrcode.png，" +
+                "只在本 App 的二维码页展示；二维码约 2 分钟过期，过期或扫码未确认时请点“刷新二维码”重新生成。" +
+                "\n临时兜底步骤：① 点“直接启动 QQ（不注入）”，在 Ubuntu 桌面/noVNC 中显示官方 QQ 登录窗口并扫码；" +
+                "② 登录后回到 QQ 页点“重新注入 NapCat 并启动”。注意：直接 QQ 使用 desktop/qq-home，NapCat 使用 napcat/qq-home，" +
+                "两者 HOME 与登录态不共享；该入口只用于先显示官方 QQ 登录窗口，切回 NapCat 后仍需在本 App 二维码页重新扫码（不会自动复用登录态）。" +
+                "\n失败后点“导出诊断日志”可获取启动命令、QQ 输出、登录探测、进程树、窗口树、端口探测与 NapCat 日志。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         ManagerSection("自动同意好友") {

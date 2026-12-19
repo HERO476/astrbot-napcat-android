@@ -413,8 +413,10 @@ private fun HomeScreen(
                 else -> "未安装（一键接管时自动下载校验）"
             }, napcat.configuration.qqInstalled || desktop.configuration.qqInstalled)
             StatusLine("登录状态", when {
-                napcat.running && !napcat.onlineUin.isNullOrBlank() -> "已登录 · ${napcat.onlineUin}"
-                napcat.running -> "运行中，等待扫码登录"
+                !napcat.onlineUin.isNullOrBlank() -> "已登录 · ${napcat.onlineUin}"
+                napcat.running && napcat.qrScanned -> "已扫码，请在手机 QQ 上确认登录"
+                napcat.running && napcat.qrExpired -> "二维码已过期，请到二维码页刷新"
+                napcat.running -> "运行中，等待扫码登录（无窗口模式）"
                 napcat.starting -> "启动中…（${napCatStartStepLabel(napcat.startStep)}）"
                 else -> "未登录 / 未启动"
             }, !napcat.onlineUin.isNullOrBlank())

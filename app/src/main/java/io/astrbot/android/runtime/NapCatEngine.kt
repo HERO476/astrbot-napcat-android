@@ -6,8 +6,13 @@ import io.astrbot.android.LocalizedStateException
 import io.astrbot.android.R
 import io.astrbot.android.checkLocalized
 import io.astrbot.android.core.CancellableStartGate
+import io.astrbot.android.core.LoginProbeState
+import io.astrbot.android.core.QR_LOGIN_TTL_MS
 import io.astrbot.android.core.QqWindowMatcher
 import io.astrbot.android.core.SecretRedactor
+import io.astrbot.android.core.isQrCodeExpired
+import io.astrbot.android.core.mergeOnlineUin
+import io.astrbot.android.core.parseNapCatLogSignal
 import io.astrbot.android.userFacingMessage
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +50,9 @@ data class NapCatState(
     val lastStartDurationMs: Long = 0L,
     val lastStartAtMillis: Long = 0L,
     val qrCodeReady: Boolean = false,
+    val qrExpired: Boolean = false,
+    val qrScanned: Boolean = false,
+    val qrCodeModifiedAt: Long = 0L,
     val webUiListening: Boolean = false,
     val recentLog: List<String> = emptyList(),
 )
@@ -277,8 +285,8 @@ class NapCatEngine internal constructor(
         val deadlineNanos = startedAtNanos + totalTimeoutMs * 1_000_000L
         var currentStep = NapCatStartStep.PREPARING
         runCatching { env.clearQrCode() }
-        NapCatStore.state.update { it.copy(qrCodeReady = false, webUiListening = false, recentLog = emptyList(),
-            lastStartAtMillis = startedAtWall, onlineUin = null) }
+        NapCatStore.state.update { it.copy(qrCodeReady = false, qrExpired = false, qrScanned = false, qrCodeModifiedAt = 0L,
+            webUiListening = false, recentLog = emptyList(), lastStartAtMillis = startedAtWall, onlineUin = null) }
         try {
             ensureStartActive(session, deadlineNanos, currentStep, startedAtNanos)
             env.prepareAssets()
@@ -343,7 +351,8 @@ class NapCatEngine internal constructor(
                     NapCatStore.state.update { it.copy(running = true, starting = false, error = null,
                         oneBotListening = it.oneBotListening, onlineUin = null, startStep = null, startStartedAtMillis = 0L,
                         lastStartDurationMs = elapsed, lastStartAtMillis = startedAtWall,
-                        qrCodeReady = env.napCatQrCodeAvailable(startedAtWall), webUiListening = env.napCatHeadlessReady()) }
+                        qrCodeReady = env.napCatQrCodeAvailable(startedAtWall), qrExpired = false, qrScanned = false,
+                        qrCodeModifiedAt = env.napCatQrCodeModifiedAt(), webUiListening = env.napCatHeadlessReady()) }
                     true
                 }
             }
@@ -394,8 +403,16 @@ class NapCatEngine internal constructor(
     private fun logLine(line: String) {
         val redacted = SecretRedactor.redact(line)
         env.log(redacted)
+        val signal = parseNapCatLogSignal(line)
         NapCatStore.state.update { state ->
-            state.copy(recentLog = (state.recentLog + redacted).takeLast(RECENT_LOG_LINES))
+            var next = state.copy(recentLog = (state.recentLog + redacted).takeLast(RECENT_LOG_LINES))
+            when {
+                signal.qrScanned -> next = next.copy(qrScanned = true, qrExpired = false)
+                signal.qrExpired -> next = next.copy(qrExpired = true, qrScanned = false)
+                signal.qrFresh || signal.loggedInEvent -> next = next.copy(qrScanned = false, qrExpired = false)
+            }
+            if (signal.loggedOutEvent) next = next.copy(onlineUin = null, qrScanned = false, qrExpired = false)
+            next
         }
     }
 
@@ -567,14 +584,37 @@ class NapCatEngine internal constructor(
         while (currentCoroutineContext().isActive) {
             val alive = synchronized(control) { process === owned && owned.process.isAlive }
             if (!alive) break
-            val probe = runCatching { env.probe(queryLogin = tick % 3 == 0) }.getOrNull()
+            val notLoggedIn = NapCatStore.state.value.onlineUin.isNullOrBlank()
+            val queryLogin = notLoggedIn || tick % 3 == 0
+            val probe = runCatching { env.probe(queryLogin = queryLogin) }.getOrNull()
             val qrReady = runCatching { env.napCatQrCodeAvailable(startedAtWall) }.getOrDefault(false)
             val serviceReady = runCatching { env.napCatHeadlessReady() }.getOrDefault(false)
+            val qrModified = runCatching { env.napCatQrCodeModifiedAt() }.getOrDefault(0L)
             if (probe != null) {
+                var previousUin: String? = null
                 synchronized(control) {
-                    if (process === owned) NapCatStore.state.update {
-                        it.copy(oneBotListening = probe.oneBotListening, astrBotListening = probe.astrBotListening,
-                            onlineUin = probe.onlineUin ?: it.onlineUin, qrCodeReady = qrReady, webUiListening = serviceReady)
+                    if (process === owned) {
+                        previousUin = NapCatStore.state.value.onlineUin
+                        val now = System.currentTimeMillis()
+                        NapCatStore.state.update {
+                            val mergedUin = mergeOnlineUin(it.onlineUin, probe.loginState, probe.onlineUin)
+                            val loggedIn = !mergedUin.isNullOrBlank()
+                            val newQrFile = qrModified > 0L && qrModified != it.qrCodeModifiedAt
+                            val expired = if (loggedIn) false else if (newQrFile) false
+                                else it.qrExpired || isQrCodeExpired(qrModified, now, QR_LOGIN_TTL_MS)
+                            val scanned = if (loggedIn || newQrFile) false else it.qrScanned
+                            it.copy(oneBotListening = probe.oneBotListening, astrBotListening = probe.astrBotListening,
+                                onlineUin = mergedUin,
+                                qrCodeReady = qrReady && !loggedIn, qrExpired = expired, qrScanned = scanned,
+                                qrCodeModifiedAt = if (qrModified > 0L) qrModified else it.qrCodeModifiedAt,
+                                webUiListening = serviceReady)
+                        }
+                        val currentUin = NapCatStore.state.value.onlineUin
+                        if (probe.loginState != LoginProbeState.UNKNOWN && currentUin != previousUin) {
+                            logLine("[QQ] login state: ${currentUin ?: "none"} " +
+                                "(previous=${previousUin ?: "none"}, state=${probe.loginState}, " +
+                                "source=${probe.loginSource ?: "none"})")
+                        }
                     }
                 }
             }
@@ -600,6 +640,7 @@ class NapCatEngine internal constructor(
                 val exitMessage = runCatching { AppText.get(R.string.napcat_exited, code) }.getOrDefault("QQ exited: $code")
                 NapCatStore.state.update { state -> state.copy(running = false, oneBotListening = false,
                     onlineUin = null, starting = false, startStep = null, startStartedAtMillis = 0L, qrCodeReady = false,
+                    qrExpired = false, qrScanned = false, qrCodeModifiedAt = 0L,
                     webUiListening = false, error = exitMessage) }
             }
         }
@@ -641,8 +682,8 @@ class NapCatEngine internal constructor(
             // Never clear a timeout/error written by the watchdog while cleanup is converging.
             val finalError = error ?: it.error
             it.copy(starting = false, running = false, oneBotListening = false, onlineUin = null, error = finalError,
-                startStep = null, startStartedAtMillis = 0L, qrCodeReady = false, webUiListening = false,
-                lastStartDurationMs = duration ?: it.lastStartDurationMs)
+                startStep = null, startStartedAtMillis = 0L, qrCodeReady = false, qrExpired = false, qrScanned = false,
+                qrCodeModifiedAt = 0L, webUiListening = false, lastStartDurationMs = duration ?: it.lastStartDurationMs)
         }
         runCatching { env.clearQrCode() }
     }
@@ -727,7 +768,8 @@ class NapCatEngine internal constructor(
             runCatching { env.clearQrCode() }
             synchronized(control) {
                 if (process == null) NapCatStore.state.update { it.copy(running = false, starting = false, oneBotListening = false,
-                    onlineUin = null, startStep = null, startStartedAtMillis = 0L, qrCodeReady = false, webUiListening = false) }
+                    onlineUin = null, startStep = null, startStartedAtMillis = 0L, qrCodeReady = false, qrExpired = false,
+                    qrScanned = false, qrCodeModifiedAt = 0L, webUiListening = false) }
             }
         }
     }

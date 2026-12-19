@@ -8,7 +8,10 @@ import io.astrbot.android.R
 import io.astrbot.android.checkLocalized
 import io.astrbot.android.LocalizedStateException
 import io.astrbot.android.core.ArchivePaths
+import io.astrbot.android.core.LoginProbeResolution
+import io.astrbot.android.core.LoginProbeState
 import io.astrbot.android.core.SecretRedactor
+import io.astrbot.android.core.resolveLoginProbe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -39,7 +42,15 @@ data class NapCatConfiguration(
 )
 
 /** Port and account observations read from the guest without starting a process. */
-data class NapCatProbe(val oneBotListening: Boolean = false, val astrBotListening: Boolean = false, val onlineUin: String? = null)
+data class NapCatProbe(
+    val oneBotListening: Boolean = false,
+    val astrBotListening: Boolean = false,
+    val onlineUin: String? = null,
+    val loginState: LoginProbeState = LoginProbeState.UNKNOWN,
+    val loginChecked: Boolean = false,
+    val loginSource: String? = null,
+    val probeError: String? = null,
+)
 
 /**
  * Owns the immutable parts of the NapCat integration: the imported program directory,
@@ -66,10 +77,17 @@ class NapCatRepository(private val context: Context) {
     }.getOrDefault(false)
     fun qrCodeModifiedAt(): Long = runCatching { qrCodeFile.lastModified() }.getOrDefault(0L)
     fun clearQrCode() { runCatching { qrCodeFile.delete() } }
-    private val client by lazy {
+    private val clientDelegate = lazy {
         OkHttpClient.Builder().connectTimeout(1, TimeUnit.SECONDS).readTimeout(2, TimeUnit.SECONDS)
             .callTimeout(3, TimeUnit.SECONDS).followRedirects(false).build()
     }
+    private val client by clientDelegate
+    // WebSocket lifetime must not be bounded by the short HTTP callTimeout used for port probes.
+    private val wsClientDelegate = lazy {
+        OkHttpClient.Builder().connectTimeout(2, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS).followRedirects(false).build()
+    }
+    private val wsClient by wsClientDelegate
 
     fun desired() = preferences.getBoolean("desired_napcat", false)
     fun setDesired(value: Boolean) { check(preferences.edit().putBoolean("desired_napcat", value).commit()) }
@@ -460,7 +478,26 @@ class NapCatRepository(private val context: Context) {
     }.getOrDefault(false)
 
     suspend fun probe(queryLogin: Boolean = true): NapCatProbe = withContext(Dispatchers.IO) {
-        NapCatProbe(oneBotListening(), astrBotListening(), if (queryLogin) onlineAccount() else null)
+        val oneBot = oneBotListening()
+        val astr = astrBotListening()
+        if (!queryLogin) return@withContext NapCatProbe(oneBot, astr, loginState = LoginProbeState.UNKNOWN, loginChecked = false)
+        val ws = onlineAccountDetailed()
+        val resolution = resolveLoginProbe(
+            wsState = ws.state,
+            wsAccount = ws.account,
+            wsError = ws.error,
+            oneBotListening = oneBot,
+            configAccount = if (ws.state == LoginProbeState.UNKNOWN && oneBot) accountFromConfigFiles() else null,
+        )
+        NapCatProbe(
+            oneBotListening = oneBot,
+            astrBotListening = astr,
+            onlineUin = resolution.account,
+            loginState = resolution.state,
+            loginChecked = true,
+            loginSource = resolution.source,
+            probeError = resolution.error,
+        )
     }
 
     private fun oneBotListening(): Boolean = runCatching {
@@ -472,32 +509,67 @@ class NapCatRepository(private val context: Context) {
         true
     }.getOrDefault(false)
 
-    /** Ask NapCat for the signed-in account; an unauthenticated socket closes without an answer. */
-    private suspend fun onlineAccount(): String? = withTimeoutOrNull(3_000) {
-        suspendCancellableCoroutine { continuation ->
-            val secret = runCatching { token() }.getOrNull()
-            val request = Request.Builder().url("ws://127.0.0.1:$ONEBOT_PORT/").apply {
-                if (!secret.isNullOrBlank()) header("Authorization", "Bearer $secret")
-            }.build()
-            val socket = client.newWebSocket(request, object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    webSocket.send("{\"action\":\"get_login_info\",\"echo\":\"napcat-status\"}")
-                }
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    val value = runCatching { JSONObject(text) }.getOrNull() ?: return
-                    if (value.optString("echo") != "napcat-status") return
-                    val account = value.optJSONObject("data")?.opt("user_id")?.toString()
-                        ?.takeIf { it.matches(Regex("[0-9]{5,20}")) }
-                    if (continuation.isActive) continuation.resume(account)
-                    webSocket.close(1000, null)
-                }
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (continuation.isActive) continuation.resume(null)
-                }
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
-            })
-            continuation.invokeOnCancellation { socket.cancel() }
+    private fun accountFromConfigFiles(): String? = runCatching {
+        val config = File(program, "config")
+        config.listFiles().orEmpty()
+            .filter { it.isFile && ONE_BOT_ACCOUNT.matches(it.name) }
+            .maxByOrNull { it.lastModified() }
+            ?.let { ONE_BOT_ACCOUNT.matchEntire(it.name)?.groupValues?.get(1) }
+    }.getOrNull()
+
+    /** Three-state WS login probe: only a well-formed negative response is LOGGED_OUT; all transport issues are UNKNOWN. */
+    private suspend fun onlineAccountDetailed(): LoginProbeResolution {
+        val result = withTimeoutOrNull(3_500) {
+            suspendCancellableCoroutine<LoginProbeResolution> { continuation ->
+                val secret = runCatching { token() }.getOrNull()
+                val url = if (secret.isNullOrBlank()) "ws://127.0.0.1:$ONEBOT_PORT/"
+                else "ws://127.0.0.1:$ONEBOT_PORT/?access_token=$secret"
+                val request = Request.Builder().url(url).apply {
+                    if (!secret.isNullOrBlank()) header("Authorization", "Bearer $secret")
+                }.build()
+                val socket = wsClient.newWebSocket(request, object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send("{\"action\":\"get_login_info\",\"echo\":\"napcat-status\"}")
+                    }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val value = runCatching { JSONObject(text) }.getOrNull() ?: return
+                        if (value.optString("echo") != "napcat-status") return
+                        val data = value.optJSONObject("data")
+                        val rawAccount = (data?.opt("user_id") ?: data?.opt("uin") ?: value.opt("self_id"))?.toString()
+                        val account = rawAccount?.takeIf { it.matches(Regex("[0-9]{5,20}")) }
+                        val status = value.optString("status")
+                        val retcode = value.optInt("retcode", 0)
+                        val message = value.optString("message")
+                        val resolution = when {
+                            !account.isNullOrBlank() && account != "0" ->
+                                LoginProbeResolution(LoginProbeState.LOGGED_IN, account, "onebot-ws", null)
+                            rawAccount == "0" && status == "ok" ->
+                                LoginProbeResolution(LoginProbeState.LOGGED_OUT, null, null, "user_id=0")
+                            status == "failed" && retcode !in 1400..1404 &&
+                                (message.contains("login", true) || message.contains("登录")) ->
+                                LoginProbeResolution(LoginProbeState.LOGGED_OUT, null, null, "explicit not-logged-in: $message")
+                            else ->
+                                LoginProbeResolution(LoginProbeState.UNKNOWN, null, null,
+                                    "login-info empty (status=$status retcode=$retcode)")
+                        }
+                        if (continuation.isActive) continuation.resume(resolution)
+                        webSocket.close(1000, null)
+                    }
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        if (continuation.isActive) continuation.resume(LoginProbeResolution(
+                            LoginProbeState.UNKNOWN, null, null,
+                            "${t.javaClass.simpleName}: ${t.message.orEmpty().take(120)}"))
+                    }
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        if (continuation.isActive) continuation.resume(LoginProbeResolution(
+                            LoginProbeState.UNKNOWN, null, null, "ws closed before response (code=$code)"))
+                    }
+                })
+                continuation.invokeOnCancellation { socket.cancel() }
+            }
         }
+        return result ?: LoginProbeResolution(LoginProbeState.UNKNOWN, null, null, "ws timeout")
     }
 
     fun diagnosticTail(): String = buildString {
@@ -530,6 +602,18 @@ class NapCatRepository(private val context: Context) {
         val oneBotCode = runCatching {
             client.newCall(Request.Builder().url("http://127.0.0.1:$ONEBOT_PORT/").build()).execute().use { it.code }
         }.getOrNull()
+        val webUiCode = runCatching {
+            client.newCall(Request.Builder().url("http://127.0.0.1:$WEBUI_PORT/webui").build()).execute().use { it.code }
+        }.getOrNull()
+        val loginProbe = runCatching { probe(queryLogin = true) }.getOrNull()
+        val accountFiles = runCatching {
+            File(program, "config").listFiles().orEmpty()
+                .filter { it.isFile && ONE_BOT_ACCOUNT.matches(it.name) }
+                .sortedByDescending { it.lastModified() }
+                .take(6)
+                .joinToString(", ") { "${it.name}@${it.lastModified()}" }
+        }.getOrDefault("")
+        val engineState = NapCatStore.state.value
         buildString {
             appendLine("== NapCat / Linux QQ launch diagnostics ==")
             appendLine("guest root: /manager/extensions/napcat/program")
@@ -542,11 +626,19 @@ class NapCatRepository(private val context: Context) {
             appendLine("package.json main=$packageMain")
             appendLine("loadNapCat.js exists=${loader.isFile} content=${runCatching { loader.readText().take(400) }.getOrDefault("")}")
             appendLine("qrcode.png exists=${qrCodeAvailable()} bytes=${runCatching { qrCodeFile.length() }.getOrDefault(0)} modified=${qrCodeModifiedAt()}")
+            appendLine("engineState: running=${engineState.running} starting=${engineState.starting} oneBot=${engineState.oneBotListening} " +
+                "onlineUin=${engineState.onlineUin ?: "none"} qrReady=${engineState.qrCodeReady} qrScanned=${engineState.qrScanned} " +
+                "qrExpired=${engineState.qrExpired} qrModified=${engineState.qrCodeModifiedAt} lastStartAt=${engineState.lastStartAtMillis}")
+            appendLine("loginProbe: checked=${loginProbe?.loginChecked} state=${loginProbe?.loginState ?: "none"} " +
+                "onlineUin=${loginProbe?.onlineUin ?: "none"} source=${loginProbe?.loginSource ?: "none"} " +
+                "error=${loginProbe?.probeError ?: "none"} oneBot=${loginProbe?.oneBotListening} " +
+                "astrBot=${loginProbe?.astrBotListening}")
+            appendLine("config account files: ${accountFiles.ifBlank { "(none)" }}")
             appendLine("config/napcat.json:")
             appendLine(runCatching { File(program, "config/napcat.json").readText().take(4000) }.getOrDefault("(missing)"))
             appendLine("== ports ==")
             appendLine("OneBot $ONEBOT_PORT http=${oneBotCode ?: "none"} socket=${probePort(ONEBOT_PORT)}")
-            appendLine("NapCat WebUI $WEBUI_PORT socket=${probePort(WEBUI_PORT)}")
+            appendLine("NapCat WebUI $WEBUI_PORT http=${webUiCode ?: "none"} socket=${probePort(WEBUI_PORT)}")
             appendLine("AstrBot reverse $ASTRBOT_REVERSE_PORT socket=${probePort(ASTRBOT_REVERSE_PORT)}")
             appendLine("noVNC 6081 socket=${probePort(6081)} vnc 5920 socket=${probePort(5920)}")
             appendLine("== recent engine/QQ log ==")
@@ -601,8 +693,14 @@ class NapCatRepository(private val context: Context) {
     }
 
     fun close() {
-        client.dispatcher.executorService.shutdown()
-        client.connectionPool.evictAll()
+        if (clientDelegate.isInitialized()) {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+        if (wsClientDelegate.isInitialized()) {
+            wsClient.dispatcher.executorService.shutdown()
+            wsClient.connectionPool.evictAll()
+        }
     }
 
     private fun writeTextAtomic(file: File, value: String) {

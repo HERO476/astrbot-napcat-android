@@ -628,6 +628,29 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     napcat.refresh()
                 }
                 "napcat-stop" -> { napcatRepository.setDesired(false); napcat.stop(); napcat.refresh() }
+                // Real QR regeneration: NapCat.Shell only writes cache/qrcode.png on startup or after QQ's
+                // QR-expiry event; reloading the WebView cannot refresh an expired QR.
+                "napcat-refresh-qr" -> {
+                    if (!NapCatStore.state.value.onlineUin.isNullOrBlank()) {
+                        updateState { it.copy(notice = "当前已登录，无需刷新登录二维码") }
+                    } else {
+                        updateState { it.copy(phase = "正在重新生成 QQ 登录二维码…") }
+                        checkLocalized(desktopRepository.configuration().installed) { AppText.get(R.string.desktop_install_first) }
+                        checkLocalized(napcatRepository.configuration().injected) { AppText.get(R.string.napcat_inject_required) }
+                        desktop.stopQq()
+                        desktopRepository.setQqDesired(false)
+                        if (!DesktopStore.state.value.running) { desktop.start(); desktopRepository.setDesired(true); desktop.refresh() }
+                        napcat.stop()
+                        runCatching { napcatRepository.clearQrCode() }
+                        NapCatStore.state.update { it.copy(error = null, onlineUin = null, qrCodeReady = false, qrExpired = false,
+                            qrScanned = false, qrCodeModifiedAt = 0L, recentLog = emptyList()) }
+                        runCatching { napcatRepository.ensureCompatibilityConfig() }
+                        napcat.start()
+                        napcatRepository.setDesired(true)
+                        napcat.refresh()
+                        updateState { it.copy(notice = "已重新生成 QQ 登录二维码，请用手机 QQ 扫码并在手机上确认") }
+                    }
+                }
                 "napcat-restart" -> {
                     updateState { it.copy(phase = AppText.get(R.string.napcat_starting)) }
                     checkLocalized(desktopRepository.configuration().installed) { AppText.get(R.string.desktop_install_first) }
@@ -1030,13 +1053,13 @@ class RuntimeController(private val context: Context, private val scope: Corouti
     }
 
     private fun mayStartNapCat(action: String): Boolean = action in setOf(
-        "napcat-oneclick", "napcat-start", "napcat-restart", "napcat-after-login", "napcat-reinject",
+        "napcat-oneclick", "napcat-start", "napcat-restart", "napcat-refresh-qr", "napcat-after-login", "napcat-reinject",
         "reconcile", "initialize", "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open",
         "start", "restart",
     )
 
     private fun startupTimeoutMs(action: String): Long? = when (action) {
-        "napcat-start", "napcat-restart", "napcat-after-login", "napcat-reinject", "napcat-focus-window" -> 150_000L
+        "napcat-start", "napcat-restart", "napcat-refresh-qr", "napcat-after-login", "napcat-reinject", "napcat-focus-window" -> 150_000L
         "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open", "napcat-direct-qq" -> 120_000L
         "napcat-oneclick", "desktop-qq-install", "desktop-qq-install-deb", "desktop-install" -> 600_000L
         "initialize", "reconcile" -> 600_000L

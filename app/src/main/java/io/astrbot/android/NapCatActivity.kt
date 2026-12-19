@@ -133,8 +133,8 @@ class NapCatActivity : LocalizedActivity() {
                         logs = withContext(Dispatchers.IO) { repository.diagnosticTail() }
                     }
                     if (page == NapCatPage.HOME && snapshot.programInstalled) {
-                        val next = withContext(Dispatchers.IO) { runCatching { repository.probe(queryLogin = tick % 3 == 0) }.getOrNull() }
-                        if (next != null) probe = next.copy(onlineUin = next.onlineUin ?: probe.onlineUin)
+                        val next = withContext(Dispatchers.IO) { runCatching { repository.probe(queryLogin = false) }.getOrNull() }
+                        if (next != null) probe = next
                     }
                     tick++
                     delay(if (page == NapCatPage.LOGS) 1000 else 2000)
@@ -153,7 +153,8 @@ class NapCatActivity : LocalizedActivity() {
             running -> AppText.get(R.string.napcat_status_running)
             else -> AppText.get(R.string.napcat_status_stopped)
         }
-        val account = state.onlineUin ?: probe.onlineUin
+        // Same authoritative online state source as the home page (NapCatEngine monitorLoop).
+        val account = state.onlineUin
         Scaffold(topBar = {
             Row(Modifier.fillMaxWidth().statusBarsPadding().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { back() }) { Icon(painterResource(R.drawable.ic_back), AppText.get(R.string.ui_back), Modifier.size(22.dp)) }

@@ -114,7 +114,7 @@ private enum class TakeoverStage { INIT, QQ, CONFIGURE, START, RUNNING }
         if (decision.openQrPage) onDesktop()
         decision.startupAction?.let { run(it) }
     }
-    val account = napcat.onlineUin ?: configuration.uin
+    val account = napcat.onlineUin
     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {

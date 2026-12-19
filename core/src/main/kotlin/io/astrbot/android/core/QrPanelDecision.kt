@@ -1,5 +1,10 @@
 package io.astrbot.android.core
 
+const val QR_LOGIN_TTL_MS = 120_000L
+
+fun isQrCodeExpired(modifiedAt: Long, now: Long, ttlMs: Long = QR_LOGIN_TTL_MS): Boolean =
+    modifiedAt > 0L && now - modifiedAt > ttlMs
+
 data class QrPanelVisibility(
     val loggedIn: Boolean,
     val eligible: Boolean,
