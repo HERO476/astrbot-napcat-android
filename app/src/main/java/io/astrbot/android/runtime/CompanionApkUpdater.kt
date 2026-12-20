@@ -20,6 +20,8 @@ import androidx.core.content.FileProvider
 import io.astrbot.android.BuildConfig
 import io.astrbot.android.CompanionUpdateResult
 import io.astrbot.android.core.CompanionVersion
+import io.astrbot.android.core.PermissionFallbackPolicy
+import io.astrbot.android.core.PermissionSettingsTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,14 +30,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-enum class ApkUpdatePhase { IDLE, NEED_PERMISSION, DOWNLOADING, VERIFYING, READY, FAILED }
+enum class ApkUpdatePhase { IDLE, PREPARING, NEED_PERMISSION, DOWNLOADING, VERIFYING, READY, FAILED }
 
 data class ApkUpdateState(
     val phase: ApkUpdatePhase = ApkUpdatePhase.IDLE,
@@ -48,20 +52,9 @@ data class ApkUpdateState(
     val error: String = "",
     val expectedSha256: String = "",
     val packageSize: Long = 0L,
-)
-
-private data class PendingApkUpdate(
-    val version: String,
-    val url: String,
-    val name: String,
-    val size: Long,
-    val sha256: String,
-    val downloadId: Long = -1L,
-    val apkPath: String = "",
-    val ready: Boolean = false,
-    val verifiedSize: Long = 0L,
-    val verifiedMtime: Long = 0L,
-    val verifiedSha: String = "",
+    val permissionGranted: Boolean = false,
+    val permissionPromptNonce: Long = 0L,
+    val permissionHint: String = "",
 )
 
 private data class DownloadSnapshot(
@@ -102,7 +95,12 @@ object CompanionApkUpdater {
     val state: StateFlow<ApkUpdateState> = _state.asStateFlow()
     private val lock = Any()
     private val downloadControl = Any()
+    private val flowLock = Any()
     private val receiverRegistered = AtomicBoolean(false)
+    private val foregroundObserverStarted = AtomicBoolean(false)
+    private val preparingRequest = AtomicBoolean(false)
+    private val permissionPromptCounter = AtomicLong(0L)
+    private val consumedPermissionPromptNonce = AtomicLong(0L)
     private val verifying = AtomicBoolean(false)
     private val installing = AtomicBoolean(false)
     @Volatile private var appContext: Context? = null
@@ -128,19 +126,45 @@ object CompanionApkUpdater {
     fun resume(context: Context) {
         val app = context.applicationContext
         synchronized(lock) { if (appContext == null) appContext = app }
+        startForegroundObserver(app)
         scope.launch(Dispatchers.IO) {
             registerReceiver(app)
             resumeInternal(app)
         }
     }
 
-    /** Called when the user taps 「立即更新到 vX」 on a release result card. */
+    /**
+     * Called when the user taps 「立即更新到 vX」 on a release result card.
+     * Immediately publishes PREPARING (state-driven UI + duplicate-click guard) and only persists
+     * through the IO flow; the permission page is opened by UI observing NEED_PERMISSION state.
+     */
     fun requestUpdate(context: Context, result: CompanionUpdateResult) {
         val app = context.applicationContext
         synchronized(lock) { if (appContext == null) appContext = app }
+        startForegroundObserver(app)
+        val version = result.latestVersion.orEmpty().trim()
+        val current = _state.value
+        if (current.version == version && current.phase in setOf(
+                ApkUpdatePhase.PREPARING, ApkUpdatePhase.NEED_PERMISSION, ApkUpdatePhase.DOWNLOADING,
+                ApkUpdatePhase.VERIFYING, ApkUpdatePhase.READY,
+            )
+        ) return
+        if (!preparingRequest.compareAndSet(false, true)) return
+        _state.value = ApkUpdateState(
+            phase = ApkUpdatePhase.PREPARING,
+            version = version,
+            message = "正在准备更新…",
+            totalBytes = result.downloadSize.coerceAtLeast(0L),
+            expectedSha256 = result.expectedSha256.trim().lowercase(),
+            permissionPromptNonce = current.permissionPromptNonce,
+        )
         scope.launch(Dispatchers.IO) {
-            registerReceiver(app)
-            requestUpdateInternal(app, result)
+            try {
+                registerReceiver(app)
+                requestUpdateInternal(app, result)
+            } finally {
+                preparingRequest.set(false)
+            }
         }
     }
 
@@ -155,6 +179,7 @@ object CompanionApkUpdater {
 
     fun onResume(context: Context) {
         val app = context.applicationContext
+        startForegroundObserver(app)
         scope.launch(Dispatchers.IO) {
             registerReceiver(app)
             if (_state.value.phase == ApkUpdatePhase.NEED_PERMISSION) onPermissionResultInternal(app)
@@ -162,8 +187,84 @@ object CompanionApkUpdater {
         }
     }
 
+    /**
+     * Marks a state-driven permission prompt nonce as consumed. Each nonce opens the settings page
+     * at most once, so re-entering the update screen or configuration changes never auto-prompt
+     * again; the explicit 「前往授权」/「继续下载」 buttons remain available.
+     */
+    fun consumePermissionPrompt(nonce: Long): Boolean {
+        if (nonce <= 0L) return false
+        while (true) {
+            val previous = consumedPermissionPromptNonce.get()
+            if (nonce <= previous) return false
+            if (consumedPermissionPromptNonce.compareAndSet(previous, nonce)) return true
+        }
+    }
+
+    /** State-driven request to open the unknown-sources settings page (increments prompt nonce). */
+    fun requestPermissionPrompt(context: Context) {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            registerReceiver(app)
+            flow(app).requestPermissionPrompt()
+        }
+    }
+
+    /** Explicit fallback button in NEED_PERMISSION: continue pending download/verify after granting. */
+    fun continuePendingUpdate(context: Context) {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            registerReceiver(app)
+            onPermissionResultInternal(app)
+        }
+    }
+
+    fun onPermissionLaunchFailed(context: Context) {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            registerReceiver(app)
+            flow(app).permissionLaunchFailed()
+        }
+    }
+
+    /**
+     * Ordered unknown-sources permission page intents:
+     * ACTION_MANAGE_UNKNOWN_APP_SOURCES(package) -> without package ->
+     * ACTION_APPLICATION_DETAILS_SETTINGS(package) -> ACTION_SECURITY_SETTINGS.
+     * This list is not pre-filtered by resolveActivity: on Android 11+ package visibility can
+     * hide these Settings handlers from resolveActivity even though startActivity succeeds, so the
+     * caller tries each intent in order and falls back on ActivityNotFoundException/SecurityException.
+     */
+    fun permissionSettingsIntents(context: Context): List<Intent> {
+        val app = context.applicationContext
+        return PermissionFallbackPolicy.ORDER.map { target -> permissionSettingsIntentFor(app, target) }
+    }
+
+    /** Resolver-filtered hint list; not used as the sole launch gate. */
+    fun permissionSettingsResolvedIntents(context: Context): List<Intent> {
+        val app = context.applicationContext
+        val resolved = PermissionFallbackPolicy.resolvedOrder { target ->
+            runCatching { app.packageManager.resolveActivity(permissionSettingsIntentFor(app, target), 0) != null }
+                .getOrDefault(false)
+        }
+        return resolved.map { target -> permissionSettingsIntentFor(app, target) }
+    }
+
+    private fun permissionSettingsIntentFor(app: Context, target: PermissionSettingsTarget): Intent {
+        val action = when (target) {
+            PermissionSettingsTarget.UNKNOWN_APP_SOURCES_PACKAGE,
+            PermissionSettingsTarget.UNKNOWN_APP_SOURCES -> Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES
+            PermissionSettingsTarget.APPLICATION_DETAILS -> Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+            PermissionSettingsTarget.SECURITY_SETTINGS -> Settings.ACTION_SECURITY_SETTINGS
+        }
+        return Intent(action).apply {
+            if (target.withPackage) data = Uri.parse("package:${app.packageName}")
+        }
+    }
+
     fun permissionSettingsIntent(context: Context): Intent =
-        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.applicationContext.packageName}"))
+        permissionSettingsResolvedIntents(context).firstOrNull()
+            ?: permissionSettingsIntentFor(context.applicationContext, PermissionFallbackPolicy.ORDER.first())
 
     fun cancelDownload(context: Context) {
         val app = context.applicationContext
@@ -185,40 +286,10 @@ object CompanionApkUpdater {
 
     private fun resumeInternal(app: Context) {
         val record = readRecord(app)
-        val current = _state.value
-        if (record == null) {
-            if (current.phase == ApkUpdatePhase.DOWNLOADING || current.phase == ApkUpdatePhase.VERIFYING) {
-                progressJob?.cancel()
-                _state.value = ApkUpdateState()
-            }
-            return
-        }
-        if (!CompanionVersion.isNewer(record.version, BuildConfig.VERSION_NAME)) {
-            // The installed App already caught up with this staged APK; remove it instead of reinstalling.
-            cleanupRecord(app, record)
+        if (record == null || !CompanionVersion.isNewer(record.version, BuildConfig.VERSION_NAME)) {
             progressJob?.cancel()
-            _state.value = ApkUpdateState()
-            return
         }
-        if (record.ready) {
-            val file = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
-            if (file != null && isVerifiedCacheValid(record, file)) {
-                publishReady(record, file)
-            } else {
-                fail(app, "已下载的安装包校验信息失效，请重新下载", record.version, record.sha256)
-            }
-            return
-        }
-        val apkFile = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
-        when {
-            record.downloadId > 0L -> queryAndApply(app, record, allowAutoInstall = false)
-            apkFile != null && apkFile.isFile -> verifyDownloaded(app, record, allowAutoInstall = false)
-            record.url.isNotBlank() -> {
-                if (canRequestPackageInstalls(app)) startDownload(app, record)
-                else publishNeedPermission(record)
-            }
-            else -> cleanupRecord(app, record)
-        }
+        flow(app).resume(allowAutoInstall = false)
     }
 
     private fun requestUpdateInternal(app: Context, result: CompanionUpdateResult) {
@@ -234,82 +305,59 @@ object CompanionApkUpdater {
             fail(app, "该 Release 未提供可用的 arm64-v8a APK 下载地址，请前往 GitHub 手动下载", version, sha256)
             return
         }
-        val current = _state.value
-        if (current.version == version && current.phase == ApkUpdatePhase.DOWNLOADING) return
-        if (current.version == version && current.phase == ApkUpdatePhase.READY &&
-            current.apkPath.isNotBlank() && File(current.apkPath).isFile) return
-        val existing = readRecord(app)?.takeIf { it.version == version && it.url == url }
-        if (existing != null && existing.ready) {
-            val existingFile = existing.apkPath.takeIf { it.isNotBlank() }?.let(::File)
-            if (existingFile != null && isVerifiedCacheValid(existing, existingFile)) {
-                publishReady(existing, existingFile)
-                return
-            }
-        }
         val record = PendingApkUpdate(
             version = version,
             url = url,
             name = safeFileName(name, version),
             size = result.downloadSize.coerceAtLeast(0L),
             sha256 = sha256,
-            downloadId = existing?.downloadId ?: -1L,
-            apkPath = existing?.apkPath.orEmpty(),
-            ready = false,
         )
-        writeRecord(app, record)
-        if (!canRequestPackageInstalls(app)) {
-            publishNeedPermission(record)
-            return
-        }
-        when {
-            record.downloadId > 0L -> queryAndApply(app, record, allowAutoInstall = true)
-            record.apkPath.isNotBlank() && File(record.apkPath).isFile ->
-                verifyDownloaded(app, record, allowAutoInstall = true)
-            else -> startDownload(app, record)
-        }
+        flow(app).prepare(record)
     }
 
     private fun onPermissionResultInternal(app: Context) {
-        val record = readRecord(app)
-        val current = _state.value
-        val version = current.version.ifBlank { record?.version.orEmpty() }
-        if (!canRequestPackageInstalls(app)) {
-            if (current.phase == ApkUpdatePhase.NEED_PERMISSION || record != null) {
-                _state.value = ApkUpdateState(
-                    phase = ApkUpdatePhase.NEED_PERMISSION,
-                    version = version,
-                    message = "尚未允许「伴星」安装未知应用，请前往系统设置授权",
-                    totalBytes = record?.size ?: current.totalBytes,
-                    downloadId = record?.downloadId ?: current.downloadId,
-                    apkPath = record?.apkPath ?: current.apkPath,
-                    expectedSha256 = record?.sha256 ?: current.expectedSha256,
-                )
-            }
-            return
-        }
-        if (record == null) {
-            if (current.phase == ApkUpdatePhase.NEED_PERMISSION) {
-                _state.value = ApkUpdateState(
-                    phase = ApkUpdatePhase.IDLE,
-                    version = version,
-                    message = "已获得安装权限，请点击「立即更新」",
-                )
-            }
-            return
-        }
-        val apkFile = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
-        if (record.ready && apkFile != null && isVerifiedCacheValid(record, apkFile)) {
-            publishReady(record, apkFile, "已获得安装权限，点击「立即安装」继续")
-            return
-        }
-        if (record.url.isNotBlank()) {
-            when {
-                record.downloadId > 0L -> queryAndApply(app, record, allowAutoInstall = true)
-                apkFile != null && apkFile.isFile -> verifyDownloaded(app, record, allowAutoInstall = true)
-                else -> startDownload(app, record)
+        flow(app).onPermissionResult()
+    }
+
+    private fun startForegroundObserver(app: Context) {
+        if (!foregroundObserverStarted.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            var wasVisible = AppVisibility.visible.value
+            AppVisibility.visible.collect { visible ->
+                if (visible && !wasVisible) onResume(app)
+                wasVisible = visible
             }
         }
     }
+
+    private fun flow(app: Context): ApkUpdateFlow = ApkUpdateFlow(
+        readRecord = { readRecord(app) },
+        writeRecord = { record -> writeRecord(app, record) },
+        canInstall = { canRequestPackageInstalls(app) },
+        isNewerVersion = { CompanionVersion.isNewer(it, BuildConfig.VERSION_NAME) },
+        isReadyStateApkPresent = { state ->
+            state.apkPath.isNotBlank() && File(state.apkPath).isFile
+        },
+        isReadyValid = { record ->
+            val file = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+            file != null && isVerifiedCacheValid(record, file)
+        },
+        apkExists = { record -> record.apkPath.takeIf { it.isNotBlank() }?.let(::File)?.isFile == true },
+        currentState = { _state.value },
+        publish = { state -> _state.value = state },
+        enqueue = { record -> startDownload(app, record) },
+        query = { record, allowAutoInstall -> queryAndApply(app, record, allowAutoInstall) },
+        verify = { record, allowAutoInstall -> verifyDownloaded(app, record, allowAutoInstall) },
+        publishReady = { record, message ->
+            val file = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+            if (file != null && file.isFile) publishReady(record, file, message)
+            else fail(app, "已下载的安装包不存在，请重新下载", record.version, record.sha256)
+        },
+        cleanup = { record -> cleanupRecord(app, record) },
+        fail = { message, version, sha256 -> fail(app, message, version, sha256) },
+        nextPromptNonce = { permissionPromptCounter.incrementAndGet() },
+        lock = flowLock,
+    )
 
     private fun cancelDownloadInternal(app: Context) {
         progressJob?.cancel()
@@ -430,7 +478,11 @@ object CompanionApkUpdater {
                 fail(app, "系统下载服务不可用", pending.version, pending.sha256)
                 return
             }
-            val dir = downloadDir(app)
+            val dir = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            if (dir == null) {
+                fail(app, "外部存储不可用，无法下载更新包", pending.version, pending.sha256)
+                return
+            }
             if (!dir.exists() && !dir.mkdirs()) {
                 fail(app, "无法创建更新下载目录", pending.version, pending.sha256)
                 return
@@ -445,14 +497,19 @@ object CompanionApkUpdater {
             val target = File(dir, pending.name)
             if (target.exists()) runCatching { target.delete() }
             removeDownloadTask(app, pending.downloadId)
-            val request = DownloadManager.Request(Uri.parse(pending.url))
-                .setTitle("伴星 v${pending.version}")
-                .setDescription("正在下载更新安装包")
-                .setMimeType("application/vnd.android.package-archive")
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, pending.name)
-                .setAllowedOverMetered(true)
-                .setAllowedOverRoaming(false)
+            val request = runCatching {
+                DownloadManager.Request(Uri.parse(pending.url))
+                    .setTitle("伴星 v${pending.version}")
+                    .setDescription("正在下载更新安装包")
+                    .setMimeType("application/vnd.android.package-archive")
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, pending.name)
+                    .setAllowedOverMetered(true)
+                    .setAllowedOverRoaming(false)
+            }.getOrElse {
+                fail(app, "外部存储不可用，无法下载更新包", pending.version, pending.sha256)
+                return
+            }
             val id = runCatching { manager.enqueue(request) }.getOrElse { error ->
                 fail(app, "无法开始下载：${error.message ?: error.javaClass.simpleName}", pending.version, pending.sha256)
                 return
@@ -615,19 +672,6 @@ object CompanionApkUpdater {
             apkPath = file.absolutePath,
             expectedSha256 = record.sha256,
             packageSize = file.length(),
-        )
-    }
-
-    private fun publishNeedPermission(record: PendingApkUpdate, message: String = "需要允许「伴星」安装未知应用，授权后将开始下载") {
-        progressJob?.cancel()
-        _state.value = ApkUpdateState(
-            phase = ApkUpdatePhase.NEED_PERMISSION,
-            version = record.version,
-            message = message,
-            totalBytes = record.size,
-            downloadId = record.downloadId,
-            apkPath = record.apkPath,
-            expectedSha256 = record.sha256,
         )
     }
 
@@ -855,8 +899,8 @@ object CompanionApkUpdater {
         )
     }
 
-    private fun writeRecord(app: Context, record: PendingApkUpdate) {
-        prefs(app).edit()
+    private fun writeRecord(app: Context, record: PendingApkUpdate): Boolean {
+        val committed = prefs(app).edit()
             .putString(KEY_VERSION, record.version)
             .putString(KEY_URL, record.url)
             .putString(KEY_NAME, record.name)
@@ -868,10 +912,14 @@ object CompanionApkUpdater {
             .putLong(KEY_VERIFIED_SIZE, record.verifiedSize)
             .putLong(KEY_VERIFIED_MTIME, record.verifiedMtime)
             .putString(KEY_VERIFIED_SHA, record.verifiedSha)
-            .apply()
+            .commit()
+        if (!committed) return false
+        val saved = readRecord(app) ?: return false
+        return saved.version == record.version && saved.url == record.url && saved.name == record.name &&
+            saved.size == record.size && saved.sha256 == record.sha256
     }
 
     private fun clearRecord(app: Context) {
-        prefs(app).edit().clear().apply()
+        prefs(app).edit().clear().commit()
     }
 }

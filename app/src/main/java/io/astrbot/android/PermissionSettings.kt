@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import io.astrbot.android.core.PermissionSettingsTarget
 
 /** Ordered system settings pages for the battery exemption, from app-specific request to app details. */
 internal enum class BatteryOptimizationRoute(val action: String, val withPackage: Boolean) {
@@ -59,6 +60,28 @@ internal fun attemptBatteryOptimizationRoutes(
         }
     }
     return null to routes.size
+}
+
+/**
+ * Tries install-permission settings targets directly in order. Package visibility can hide these
+ * pages from resolveActivity on Android 11+, but startActivity still works, so launch failures
+ * (ActivityNotFoundException/SecurityException) drive the fallback instead of resolveActivity.
+ */
+internal fun attemptPermissionSettingsLaunch(
+    targets: List<PermissionSettingsTarget>,
+    launch: (PermissionSettingsTarget) -> Unit,
+): Pair<PermissionSettingsTarget?, Int> {
+    for ((index, target) in targets.withIndex()) {
+        try {
+            launch(target)
+            return target to (index + 1)
+        } catch (_: ActivityNotFoundException) {
+            // The vendor ROM may not export this settings page; try the next fallback.
+        } catch (_: SecurityException) {
+            // Some vendor pages require a system signature; try the next fallback.
+        }
+    }
+    return null to targets.size
 }
 
 internal fun openBatteryOptimizationSettings(

@@ -23,7 +23,10 @@ class ManagerApplication : Application(), Application.ActivityLifecycleCallbacks
     override fun onActivityStopped(activity: Activity) = AppVisibility.stopped(activity)
     override fun onActivityDestroyed(activity: Activity) = AppVisibility.stopped(activity)
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-    override fun onActivityResumed(activity: Activity) = Unit
+    override fun onActivityResumed(activity: Activity) {
+        // Global foreground resume continuation, independent of which Activity returns from settings.
+        runCatching { io.astrbot.android.runtime.CompanionApkUpdater.onResume(activity.applicationContext) }
+    }
     override fun onActivityPaused(activity: Activity) = Unit
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 }

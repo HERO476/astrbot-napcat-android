@@ -39,6 +39,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import io.astrbot.android.core.ApkUpdateUiPolicy
+import io.astrbot.android.core.PermissionFallbackPolicy
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.ServiceId
 import io.astrbot.android.runtime.*
@@ -1813,17 +1815,23 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
     var showTokenDialog by rememberSaveable { mutableStateOf(false) }
     var tokenInput by rememberSaveable { mutableStateOf("") }
     val result = state.result
+    var lastPermissionNonce by rememberSaveable { mutableStateOf(0L) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         CompanionApkUpdater.onPermissionResult(context)
     }
-    fun launchInstallPermission() {
-        runCatching { permissionLauncher.launch(CompanionApkUpdater.permissionSettingsIntent(context)) }
-            .onFailure {
-                val opened = runCatching {
-                    context.startActivity(CompanionApkUpdater.permissionSettingsIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                }.isSuccess
-                if (!opened) toast(context, "无法打开安装权限设置，请手动前往系统设置允许安装未知应用")
-            }
+    fun launchPermissionChain() {
+        val intents = CompanionApkUpdater.permissionSettingsIntents(context)
+        if (intents.isEmpty()) {
+            // Keep the legacy helper referenced for compatibility, then show the in-page manual path.
+            CompanionApkUpdater.permissionSettingsIntent(context)
+            CompanionApkUpdater.onPermissionLaunchFailed(context)
+            return
+        }
+        val (launched, _) = attemptPermissionSettingsLaunch(PermissionFallbackPolicy.ORDER) { target ->
+            val index = PermissionFallbackPolicy.ORDER.indexOf(target)
+            permissionLauncher.launch(intents[index])
+        }
+        if (launched == null) CompanionApkUpdater.onPermissionLaunchFailed(context)
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, context) {
@@ -1833,10 +1841,25 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    // State-driven permission launch: the click callback never jumps to settings directly.
+    LaunchedEffect(apkState.permissionPromptNonce, apkState.phase, apkState.version) {
+        if (apkState.permissionPromptNonce == 0L) {
+            lastPermissionNonce = 0L
+        } else if (apkState.phase == ApkUpdatePhase.NEED_PERMISSION &&
+            apkState.permissionPromptNonce > lastPermissionNonce
+        ) {
+            lastPermissionNonce = apkState.permissionPromptNonce
+            // Consumed in updater scope so re-entering the page never auto-opens settings again.
+            if (!CompanionApkUpdater.consumePermissionPrompt(apkState.permissionPromptNonce)) return@LaunchedEffect
+            if (permissionUnknownSources(context)) {
+                CompanionApkUpdater.onPermissionResult(context)
+            } else {
+                launchPermissionChain()
+            }
+        }
+    }
     fun startApkUpdate(r: CompanionUpdateResult) {
-        val needsPermission = !permissionUnknownSources(context)
         CompanionApkUpdater.requestUpdate(context, r)
-        if (needsPermission) launchInstallPermission()
     }
     fun openGithub(r: CompanionUpdateResult) {
         if (!CompanionUpdateRuntime.openReleasePage(context, r.releaseUrl)) toast(context, "无法打开浏览器")
@@ -1931,11 +1954,35 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                                 ManagerActionButton("立即更新到 $versionText", { startApkUpdate(r) },
                                     Modifier.fillMaxWidth(), ActionTone.PRIMARY)
                             }
+                            ApkUpdatePhase.PREPARING -> {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                                Text(activeState.message.ifBlank { "正在准备更新…" },
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             ApkUpdatePhase.NEED_PERMISSION -> {
-                                Text(activeState.message.ifBlank { "需要允许「伴星」安装未知应用，授权后将开始下载。" },
+                                val granted = activeState.permissionGranted || permissionUnknownSources(context)
+                                val hint = activeState.permissionHint.ifBlank { activeState.message }
+                                val buttons = ApkUpdateUiPolicy.permissionButtons(
+                                    ApkUpdatePhase.NEED_PERMISSION.name, granted, activeState.version.isNotBlank(),
+                                )
+                                Text(hint.ifBlank { "需要允许「伴星」安装未知应用，授权后将开始下载。" },
                                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
-                                ManagerActionButton("前往授权", { launchInstallPermission() },
-                                    Modifier.fillMaxWidth(), ActionTone.ACCENT)
+                                if (activeState.permissionHint.isNotBlank()) {
+                                    Text("完成后返回本页会自动继续；若未自动继续，请点击「继续下载」。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    if (buttons?.showContinue == true) {
+                                        ManagerActionButton("继续下载", { CompanionApkUpdater.continuePendingUpdate(context) },
+                                            Modifier.weight(1f), if (buttons.continueEnabled) ActionTone.PRIMARY else ActionTone.NEUTRAL,
+                                            enabled = buttons.continueEnabled)
+                                    }
+                                    if (buttons?.showAuthorize == true) {
+                                        ManagerActionButton("前往授权", { CompanionApkUpdater.requestPermissionPrompt(context) },
+                                            Modifier.weight(1f), if (buttons.authorizePrimary) ActionTone.ACCENT else ActionTone.NEUTRAL)
+                                    }
+                                }
                             }
                             ApkUpdatePhase.DOWNLOADING -> {
                                 val total = activeState.totalBytes.coerceAtLeast(r.downloadSize)
