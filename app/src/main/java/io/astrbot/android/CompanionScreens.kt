@@ -34,6 +34,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.ServiceId
@@ -1272,18 +1275,25 @@ private fun PersonaEditDialog(
 
 @Composable
 internal fun PermissionsScreen(context: Context) {
-    var notifications by remember { mutableStateOf(permissionNotifications(context)) }
-    var battery by remember { mutableStateOf(permissionBatteryExempt(context)) }
-    var unknownSources by remember { mutableStateOf(permissionUnknownSources(context)) }
-    var serviceRunning by remember { mutableStateOf(RuntimeStore.state.value.services[ServiceId.ASTRBOT]?.process != ProcessState.STOPPED) }
-    fun refresh() {
-        notifications = permissionNotifications(context)
-        battery = permissionBatteryExempt(context)
-        unknownSources = permissionUnknownSources(context)
-        serviceRunning = RuntimeStore.state.value.services[ServiceId.ASTRBOT]?.process != ProcessState.STOPPED
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var revision by remember { mutableIntStateOf(0) }
+    var feedback by remember { mutableStateOf<String?>(null) }
+    var feedbackIsError by remember { mutableStateOf(false) }
+    fun refresh() { revision++ }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) revision++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refresh() }
-    LaunchedEffect(Unit) { refresh() }
+    val notifications = remember(context, revision) { permissionNotifications(context) }
+    val battery = remember(context, revision) { permissionBatteryExempt(context) }
+    val unknownSources = remember(context, revision) { permissionUnknownSources(context) }
+    val serviceRunning = remember(revision) {
+        RuntimeStore.state.value.services[ServiceId.ASTRBOT]?.process != ProcessState.STOPPED
+    }
 
     fun openNotificationSettings() {
         runCatching {
@@ -1291,12 +1301,13 @@ internal fun PermissionsScreen(context: Context) {
                 .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
         }.onFailure { openAppDetails(context) }
     }
-    fun requestBattery() {
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")))
-        }.recoverCatching {
-            context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
-        }.onFailure { openAppDetails(context) }
+    fun openBatterySettings() {
+        val launch = openBatteryOptimizationSettings(context, alreadyExempt = battery)
+        feedback = launch.message
+        feedbackIsError = launch.route == null
+        if (launch.message != null && launch.route == null) {
+            Toast.makeText(context, launch.message, Toast.LENGTH_LONG).show()
+        }
     }
     fun openUnknownSources() {
         runCatching {
@@ -1309,9 +1320,13 @@ internal fun PermissionsScreen(context: Context) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         ManagerSection("权限与降级") {
-            Text("权限不会阻塞本地功能，但缺失时会影响后台存活、通知与手动安装。点击“刷新状态”可重新检测。",
+            Text("权限不会阻塞本地功能，但缺失时会影响后台存活、通知与手动安装。返回本页时会自动重新检测，也可点击“刷新状态”手动刷新。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             ManagerActionButton("刷新状态", { refresh() }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
+            feedback?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall,
+                    color = if (feedbackIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         PermissionCard(
             title = "通知权限（Android 13+）",
@@ -1329,11 +1344,7 @@ internal fun PermissionsScreen(context: Context) {
             granted = battery,
             why = "减少系统省电/Doze 对 PRoot、AstrBot、QQ 长连接的后台清理。",
             actionLabel = if (battery) "查看电池优化列表" else "申请忽略电池优化",
-            onAction = {
-                if (battery) runCatching {
-                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                }.onFailure { openAppDetails(context) } else requestBattery()
-            },
+            onAction = { openBatterySettings() },
             degrade = "未授权：服务仍可在前台运行，但切后台/熄屏后可能被系统清理；可稍后在系统设置中加入白名单。",
         )
         PermissionCard(

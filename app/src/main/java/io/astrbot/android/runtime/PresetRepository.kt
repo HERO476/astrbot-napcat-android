@@ -57,8 +57,17 @@ class PresetRepository(private val context: Context) {
 
     fun prepareAssets() {
         directory.mkdirs()
+        val session = OpenCodeSessionStore.get(context)
         for (name in supportFiles) {
-            val bytes = context.assets.open("runtime/presets/$name").use { it.readBytes() }
+            val bytes = when (name) {
+                "provider-presets.json" -> JSONObject(asset(name))
+                    .also { ensureOpenCodeSessions(it, session) }
+                    .toString(2).plus("\n").toByteArray(Charsets.UTF_8)
+                "config-template-snippet.json" -> JSONObject(asset(name))
+                    .also { ensureOpenCodeTemplateSessions(it, session) }
+                    .toString(2).plus("\n").toByteArray(Charsets.UTF_8)
+                else -> context.assets.open("runtime/presets/$name").use { it.readBytes() }
+            }
             val target = File(directory, name)
             if (!target.isFile || !target.readBytes().contentEquals(bytes)) target.writeBytes(bytes)
         }
@@ -115,7 +124,9 @@ class PresetRepository(private val context: Context) {
         if (!config.isFile) return "waiting-for-astrbot"
         val presets = runCatching { JSONObject(asset("provider-presets.json")) }.getOrElse { return "presets-invalid" }
         val document = runCatching { JSONObject(config.readText()) }.getOrElse { return "config-invalid" }
+        val session = OpenCodeSessionStore.get(context)
         var added = 0
+        var migrated = 0
         var removed = 0
         for ((key, ledger) in listOf("provider_sources" to "appliedSources", "provider" to "appliedProviders")) {
             val incoming = presets.optJSONArray(key) ?: continue
@@ -126,27 +137,44 @@ class PresetRepository(private val context: Context) {
             for (index in 0 until incoming.length()) {
                 val item = incoming.optJSONObject(index) ?: continue
                 val id = item.optString("id")
-                if (id.isBlank() || id in present) continue
+                if (id.isBlank()) continue
+                if (id in present) {
+                    if (key == "provider_sources") {
+                        val current = (0 until existing.length()).mapNotNull { existing.optJSONObject(it) }
+                            .firstOrNull { it.optString("id") == id }
+                        if (current != null && ensureOpenCodeSessionHeader(current, session)) migrated++
+                    }
+                    continue
+                }
                 if (id in seen && !ledgerUnusable) { removed++; continue }
-                existing.put(item)
+                val copy = JSONObject(item.toString())
+                if (key == "provider_sources") ensureOpenCodeSessionHeader(copy, session)
+                existing.put(copy)
                 added++
             }
         }
-        if (added > 0) {
+        if (added > 0 || migrated > 0) {
             val backup = File(data, "cmd_config.json.presets-backup")
             if (!backup.isFile) config.copyTo(backup)
             config.writeText(document.toString(2) + "\n")
         }
         // The ledger only records ids that really survived on disk; a failed readback leaves it alone.
         val readback = runCatching { JSONObject(config.readText()) }.getOrNull()
-            ?: return if (added > 0) "write-unverified" else "config-unreadable"
+            ?: return if (added > 0 || migrated > 0) "write-unverified" else "config-unreadable"
         for ((ledger, ids) in readbackIds(readback, presets)) {
             val current = stringSet(state, ledger)
             current += ids
             state.put(ledger, JSONArray(current.sorted()))
         }
-        if (added == 0) return if (removed > 0) "already:user-removed:$removed" else "already"
-        return "added:$added"
+        if (added == 0) {
+            return when {
+                migrated > 0 && removed > 0 -> "migrated:$migrated,user-removed:$removed"
+                migrated > 0 -> "migrated:$migrated"
+                removed > 0 -> "already:user-removed:$removed"
+                else -> "already"
+            }
+        }
+        return if (migrated > 0) "added:$added,migrated:$migrated" else "added:$added"
     }
 
     /** Ids from the preset pack that are actually present in the given config document. */

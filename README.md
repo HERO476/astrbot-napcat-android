@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Ubuntu-PRoot-E95420?style=for-the-badge&amp;logo=ubuntu&amp;logoColor=white" alt="PRoot Ubuntu" />
   </p>
   <p>
-    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.13"><img src="https://img.shields.io/badge/Version-1.0.13-3867FF?style=flat-square" alt="Version 1.0.13" /></a>
+    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.14"><img src="https://img.shields.io/badge/Version-1.0.14-3867FF?style=flat-square" alt="Version 1.0.14" /></a>
     <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&amp;logo=android&amp;logoColor=white" alt="Android 8.0 and above" />
     <img src="https://img.shields.io/badge/Architecture-ARM64-64748B?style=flat-square" alt="ARM64" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-18A978?style=flat-square" alt="MIT License" /></a>
@@ -35,7 +35,7 @@
 
 应用采用 Kotlin 与 Jetpack Compose 构建原生管理界面，支持简体中文与英文。从首页接入 QQ 官方机器人和微信官方 ClawBot，通过内置 WebView 配置 AstrBot 的模型、插件与人设；终端和任务页用于运行自行部署的 Ubuntu 程序，另提供局域网访问、SSH、Linux QQ 和 cpolar 等扩展。
 
-当前内测版本为 **1.0.13**（1.0.x 内测线）。
+当前内测版本为 **1.0.14**（1.0.x 内测线）。
 
 > **内测说明**：1.0.x 为内测版本，当前 APK 使用临时内测证书签名，SHA-256 指纹为 `540fd117bf009b5da3085cc4b1cf40384dcd99c8dcfb2e1db387283f820d171d`，并非正式发布签名。请仅从 [Releases](https://github.com/HERO476/astrbot-napcat-android/releases) 获取内测包。
 

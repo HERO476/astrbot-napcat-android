@@ -10,9 +10,14 @@ import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.ServiceId
 import io.astrbot.android.runtime.DurableFiles
 import io.astrbot.android.runtime.NapCatRepository
+import io.astrbot.android.runtime.OPENCODE_SESSION_HEADER
+import io.astrbot.android.runtime.OpenCodeSessionStore
 import io.astrbot.android.runtime.PresetRepository
 import io.astrbot.android.runtime.RuntimeService
 import io.astrbot.android.runtime.RuntimeStore
+import io.astrbot.android.runtime.ensureOpenCodeSessionHeader
+import io.astrbot.android.runtime.ensureOpenCodeSessions
+import io.astrbot.android.runtime.isOpenCodePresetSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,8 +27,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -222,6 +229,7 @@ class CompanionProviderRepository(private val context: Context) {
         val fromConfig = config != null && (config.has("provider_sources") || config.has("provider"))
         val sourceArray = if (fromConfig) config!!.optJSONArray("provider_sources") else presetFile.optJSONArray("provider_sources")
         val modelArray = if (fromConfig) config!!.optJSONArray("provider") else presetFile.optJSONArray("provider")
+        val openCodeSession = withContext(Dispatchers.IO) { OpenCodeSessionStore.get(context) }
         val sources = mutableListOf<ProviderSourceItem>()
         for (i in 0 until (sourceArray?.length() ?: 0)) {
             val o = sourceArray?.optJSONObject(i) ?: continue
@@ -232,6 +240,8 @@ class CompanionProviderRepository(private val context: Context) {
             if (existingKey.isNotBlank() && secrets.get(keyName(id)) == null) {
                 withContext(Dispatchers.IO) { runCatching { secrets.put(keyName(id), existingKey) } }
             }
+            val sourceObject = JSONObject(o.toString())
+            if (isOpenCodePresetSource(id)) ensureOpenCodeSessionHeader(sourceObject, openCodeSession)
             sources += ProviderSourceItem(
                 id = id,
                 provider = o.optString("provider", id),
@@ -240,7 +250,7 @@ class CompanionProviderRepository(private val context: Context) {
                 timeout = o.optInt("timeout", 120),
                 proxy = o.optString("proxy"),
                 preset = id in presetSourceIds,
-                extra = o,
+                extra = sourceObject,
             )
         }
         val models = mutableListOf<ProviderModelItem>()
@@ -328,8 +338,11 @@ class CompanionProviderRepository(private val context: Context) {
         }
         return runCatching {
             val oldText = withContext(Dispatchers.IO) { configFile.readText() }
+            val openCodeSession = withContext(Dispatchers.IO) { OpenCodeSessionStore.get(context) }
             val document = JSONObject(oldText.removePrefix("\uFEFF"))
             mutate(document)
+            // Always keep the stable OpenCode session header present for new and migrated sources.
+            ensureOpenCodeSessions(document, openCodeSession)
             // Sync keys from encrypted storage into AstrBot config.
             val sources = document.optJSONArray("provider_sources")
             for (i in 0 until (sources?.length() ?: 0)) {
@@ -483,29 +496,20 @@ class CompanionProviderRepository(private val context: Context) {
             return@withContext ProviderTestResult(false, "Base URL 或模型 ID 无效")
         }
         val started = System.currentTimeMillis()
+        val customHeaders = source.extra.optJSONObject("custom_headers")?.let { JSONObject(it.toString()) } ?: JSONObject()
+        if (isOpenCodePresetSource(source.id) && customHeaders.optString(OPENCODE_SESSION_HEADER).isBlank()) {
+            customHeaders.put(OPENCODE_SESSION_HEADER, withContext(Dispatchers.IO) { OpenCodeSessionStore.get(context) })
+        }
+        val inference = buildProviderInferenceRequest(source.type, source.apiBase, model.model, key, customHeaders)
         val result = try {
-            val base = source.apiBase.trimEnd('/')
-            val requestBuilder = if (source.type.contains("anthropic", ignoreCase = true)) {
-                Request.Builder().url("$base/v1/models")
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01")
-            } else {
-                Request.Builder().url("$base/models")
-                    .header("Authorization", "Bearer $key")
-            }
-            requestBuilder.header("Accept", "application/json").header("User-Agent", "Companion/1.0")
-            client.newCall(requestBuilder.build()).execute().use { response ->
+            val requestBuilder = Request.Builder().url(inference.url)
+            inference.headers.forEach { (name, value) -> requestBuilder.header(name, value) }
+            val request = requestBuilder.post(inference.body.toRequestBody("application/json".toMediaType())).build()
+            client.newCall(request).execute().use { response ->
                 val code = response.code
+                val body = response.body?.string().orEmpty()
                 val latency = System.currentTimeMillis() - started
-                when {
-                    code in 200..299 -> ProviderTestResult(true, "连接成功 · HTTP $code", latency)
-                    code == 401 -> ProviderTestResult(false, "API Key 无效或已过期（401）", latency)
-                    code == 403 -> ProviderTestResult(false, "无权限或额度受限（403）", latency)
-                    code == 404 -> ProviderTestResult(false, "模型或路径不存在（404），请检查模型 ID 与 Base URL", latency)
-                    code == 429 -> ProviderTestResult(false, "请求过多（429），请稍后重试", latency)
-                    code in 500..599 -> ProviderTestResult(false, "上游服务异常（$code）", latency)
-                    else -> ProviderTestResult(false, "HTTP $code", latency)
-                }
+                providerTestResultForResponse(code, body, latency)
             }
         } catch (timeout: java.net.SocketTimeoutException) {
             ProviderTestResult(false, "连接超时（8 秒）", System.currentTimeMillis() - started)

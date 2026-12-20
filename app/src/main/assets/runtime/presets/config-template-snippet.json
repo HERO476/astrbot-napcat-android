@@ -24,6 +24,30 @@
     "proxy": "",
     "custom_headers": {}
   },
+  "OpenCode Go（OpenAI 兼容）": {
+    "id": "opencode-go",
+    "provider": "opencode",
+    "type": "openai_chat_completion",
+    "provider_type": "chat_completion",
+    "enable": true,
+    "key": [],
+    "api_base": "https://opencode.ai/inference/go/openai/v1",
+    "timeout": 120,
+    "proxy": "",
+    "custom_headers": {}
+  },
+  "OpenCode Go（Anthropic 兼容）": {
+    "id": "opencode-go-anthropic",
+    "provider": "opencode",
+    "type": "anthropic_chat_completion",
+    "provider_type": "chat_completion",
+    "enable": true,
+    "key": [],
+    "api_base": "https://opencode.ai/inference/go/anthropic",
+    "timeout": 120,
+    "proxy": "",
+    "custom_headers": {}
+  },
   "CommandCode（OpenAI 兼容）": {
     "id": "commandcode",
     "provider": "commandcode",

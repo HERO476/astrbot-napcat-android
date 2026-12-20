@@ -7,6 +7,7 @@
     "provider 通过 provider_source_id 引用 source，api_base / key / timeout / proxy 放在 source 上，model 放在 provider 上。",
     "全部预置 enable=false：用户填好 key 再启用，避免空 key 在启动时刷错误日志。",
     "key 是字符串数组，填一个或多个；anthropic 类型走 x-api-key，openai 类型走 Authorization: Bearer。",
+    "OpenCode / OpenCode Go 来源的 custom_headers.x-opencode-session 由 App 在安装内生成稳定 ses_ 值并自动注入，空占位会在合并时补齐。",
     "model ID 取自两家官方公开 /models 接口（2026-12-15 抓取），升级前应重新核对。"
   ],
   "provider_sources": [
@@ -19,7 +20,7 @@
       "key": [],
       "timeout": 120,
       "proxy": "",
-      "custom_headers": {}
+      "custom_headers": {"x-opencode-session": ""}
     },
     {
       "id": "opencode-anthropic",
@@ -30,7 +31,29 @@
       "key": [],
       "timeout": 120,
       "proxy": "",
-      "custom_headers": {}
+      "custom_headers": {"x-opencode-session": ""}
+    },
+    {
+      "id": "opencode-go",
+      "provider": "opencode",
+      "type": "openai_chat_completion",
+      "provider_type": "chat_completion",
+      "api_base": "https://opencode.ai/inference/go/openai/v1",
+      "key": [],
+      "timeout": 120,
+      "proxy": "",
+      "custom_headers": {"x-opencode-session": ""}
+    },
+    {
+      "id": "opencode-go-anthropic",
+      "provider": "opencode",
+      "type": "anthropic_chat_completion",
+      "provider_type": "chat_completion",
+      "api_base": "https://opencode.ai/inference/go/anthropic",
+      "key": [],
+      "timeout": 120,
+      "proxy": "",
+      "custom_headers": {"x-opencode-session": ""}
     },
     {
       "id": "commandcode",
