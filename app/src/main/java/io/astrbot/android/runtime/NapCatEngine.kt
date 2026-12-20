@@ -58,6 +58,26 @@ data class NapCatState(
 )
 object NapCatStore { val state = MutableStateFlow(NapCatState()) }
 
+/** Applies one NapCat output line to state; returns the updated state plus an audit line when logout clears an account. */
+internal fun applyNapCatLogLine(state: NapCatState, redactedLine: String): Pair<NapCatState, String?> {
+    val signal = parseNapCatLogSignal(redactedLine)
+    var next = state.copy(recentLog = (state.recentLog + redactedLine).takeLast(20))
+    when {
+        signal.qrScanned -> next = next.copy(qrScanned = true, qrExpired = false)
+        signal.qrExpired -> next = next.copy(qrExpired = true, qrScanned = false)
+        signal.qrFresh || signal.loggedInEvent -> next = next.copy(qrScanned = false, qrExpired = false)
+    }
+    var auditLine: String? = null
+    if (signal.loggedOutEvent) {
+        val previous = state.onlineUin?.takeIf { it.isNotBlank() }
+        next = next.copy(onlineUin = null, qrScanned = false, qrExpired = false)
+        if (previous != null) {
+            auditLine = "[QQ] login state: none (previous=$previous, state=LOGGED_OUT, source=log)"
+        }
+    }
+    return next to auditLine
+}
+
 internal data class NapCatWindow(val id: String, val width: Int, val height: Int, val viewable: Boolean, val title: String)
 
 internal interface NapCatProcessHandle {
@@ -406,16 +426,18 @@ class NapCatEngine internal constructor(
     private fun logLine(line: String) {
         val redacted = SecretRedactor.redact(line)
         env.log(redacted)
-        val signal = parseNapCatLogSignal(line)
+        var auditLine: String? = null
         NapCatStore.state.update { state ->
-            var next = state.copy(recentLog = (state.recentLog + redacted).takeLast(RECENT_LOG_LINES))
-            when {
-                signal.qrScanned -> next = next.copy(qrScanned = true, qrExpired = false)
-                signal.qrExpired -> next = next.copy(qrExpired = true, qrScanned = false)
-                signal.qrFresh || signal.loggedInEvent -> next = next.copy(qrScanned = false, qrExpired = false)
-            }
-            if (signal.loggedOutEvent) next = next.copy(onlineUin = null, qrScanned = false, qrExpired = false)
+            val (next, audit) = applyNapCatLogLine(state, redacted)
+            auditLine = audit
             next
+        }
+        auditLine?.let { audit ->
+            val redactedAudit = SecretRedactor.redact(audit)
+            env.log(redactedAudit)
+            NapCatStore.state.update { state ->
+                state.copy(recentLog = (state.recentLog + redactedAudit).takeLast(RECENT_LOG_LINES))
+            }
         }
     }
 

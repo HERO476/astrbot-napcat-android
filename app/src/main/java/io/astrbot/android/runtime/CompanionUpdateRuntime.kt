@@ -84,8 +84,8 @@ object CompanionUpdateRuntime {
         val p = prefs(app)
         LegacyUpdateTokenMigration.runOnce(
             isDone = { p.getBoolean(KEY_TOKEN_MIGRATION_DONE, false) },
-            markDone = { p.edit().putBoolean(KEY_TOKEN_MIGRATION_DONE, true).apply() },
-            remove = { CompanionSecretStore(app).remove("github_token") },
+            markDone = { p.edit().putBoolean(KEY_TOKEN_MIGRATION_DONE, true).commit() },
+            remove = { CompanionSecretStore(app).remove(LegacyUpdateTokenMigration.LEGACY_GITHUB_TOKEN_KEY) },
         )
     }
 

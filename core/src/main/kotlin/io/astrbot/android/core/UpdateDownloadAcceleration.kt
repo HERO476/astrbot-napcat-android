@@ -73,16 +73,15 @@ object UpdateDownloadAccelerationPolicy {
             val rawPath = uri.rawPath ?: return@runCatching false
             if (!rawPath.startsWith("/")) return@runCatching false
             val segments = rawPath.substring(1).split('/')
-            // Public release paths: /<owner>/<repo>/releases/download/<tag>/<asset>
-            // and the compact /<owner>/<repo>/releases/download/<asset>; extra/empty segments reject.
-            if (segments.size != 6 && segments.size != 5) return@runCatching false
+            // Exact GitHub public release asset path:
+            // https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>
+            if (segments.size != 6) return@runCatching false
             val owner = segments[0]
             val repo = segments[1]
-            if (owner.isBlank() || repo.isBlank()) return@runCatching false
+            val tag = segments[4]
+            val asset = segments[5]
+            if (owner.isBlank() || repo.isBlank() || tag.isBlank() || asset.isBlank()) return@runCatching false
             if (segments[2] != "releases" || segments[3] != "download") return@runCatching false
-            val asset = segments.last()
-            if (asset.isBlank()) return@runCatching false
-            if (segments.size == 6 && segments[4].isBlank()) return@runCatching false
             if (segments.any { it == "." || it == ".." || it.contains("..") || it.contains('\\') }) return@runCatching false
             true
         }.getOrDefault(false)

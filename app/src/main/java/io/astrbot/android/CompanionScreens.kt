@@ -1365,7 +1365,11 @@ internal fun PermissionsScreen(context: Context) {
     fun refresh() { revision++ }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) revision++
+            if (event == Lifecycle.Event.ON_RESUME) {
+                revision++
+                feedback = null
+                feedbackIsError = false
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -1821,12 +1825,6 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
     }
     fun launchPermissionChain() {
         val intents = CompanionApkUpdater.permissionSettingsIntents(context)
-        if (intents.isEmpty()) {
-            // Keep the legacy helper referenced for compatibility, then show the in-page manual path.
-            CompanionApkUpdater.permissionSettingsIntent(context)
-            CompanionApkUpdater.onPermissionLaunchFailed(context)
-            return
-        }
         val (launched, _) = attemptPermissionSettingsLaunch(PermissionFallbackPolicy.ORDER) { target ->
             val index = PermissionFallbackPolicy.ORDER.indexOf(target)
             permissionLauncher.launch(intents[index])

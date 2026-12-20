@@ -8,15 +8,18 @@ package io.astrbot.android.core
 object LegacyUpdateTokenMigration {
     const val LEGACY_GITHUB_TOKEN_KEY = "github_token"
 
-    /** Returns true only when the legacy key removal ran and the done flag was marked. */
+    /**
+     * Returns true only when the legacy key removal ran and the done flag commit succeeded.
+     * If markDone returns false (SharedPreferences commit failed), done stays unmarked for retry.
+     */
     fun runOnce(
         isDone: () -> Boolean,
-        markDone: () -> Unit,
+        markDone: () -> Boolean,
         remove: (String) -> Unit,
     ): Boolean {
         if (runCatching { isDone() }.getOrDefault(false)) return false
         val removed = runCatching { remove(LEGACY_GITHUB_TOKEN_KEY) }
         if (removed.isFailure) return false
-        return runCatching { markDone() }.isSuccess
+        return runCatching { markDone() }.getOrDefault(false)
     }
 }

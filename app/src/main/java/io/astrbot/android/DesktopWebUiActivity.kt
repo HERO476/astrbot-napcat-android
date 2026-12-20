@@ -67,8 +67,6 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private lateinit var successDetail: TextView
     private var qrImageStamp: Long = -1L
     private var preferDesktopView = false
-    private var qrEligibleNow = false
-    private var qrPanelShown = false
     private var autoOpened = false
     private var loginHandled = false
     private var lastOnlineUin: String? = null
@@ -127,9 +125,12 @@ class DesktopWebUiActivity : LocalizedActivity() {
             textSize = 13f; setTextColor(foreground); gravity = android.view.Gravity.CENTER
             setPadding(dp(10), dp(8), dp(10), dp(8)); visibility = View.GONE
             setOnClickListener {
+                val napcat = NapCatStore.state.value
+                val qrAvailable = runCatching { napCatRepo.qrCodeAvailable(qrStartThreshold(napcat)) }.getOrDefault(false)
+                val visibility = decideQrPanel(napcat.onlineUin, qrAvailable, napcat.running, napcat.starting, preferDesktopView)
                 preferDesktopView = when {
                     qrPanel.visibility == View.VISIBLE -> true
-                    qrEligibleNow -> false
+                    visibility.eligible -> false
                     else -> !preferDesktopView
                 }
                 updateRecovery()
@@ -673,9 +674,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
         val fileModified = runCatching { napCatRepo.qrCodeModifiedAt() }.getOrDefault(0L)
         val qrAvailable = runCatching { napCatRepo.qrCodeAvailable(since) }.getOrDefault(false)
         val visibility = decideQrPanel(napcat.onlineUin, qrAvailable, napcat.running, napcat.starting, preferDesktopView)
-        qrEligibleNow = visibility.eligible
         val show = visibility.showQr
-        qrPanelShown = show
         val headlessWaiting = napcat.running && !visibility.loggedIn
         qrPanel.visibility = if (show) View.VISIBLE else View.GONE
         qrToggleButton.visibility = if (visibility.showToggle) View.VISIBLE else View.GONE

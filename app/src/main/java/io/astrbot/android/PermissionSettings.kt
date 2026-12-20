@@ -79,6 +79,8 @@ internal fun attemptPermissionSettingsLaunch(
             // The vendor ROM may not export this settings page; try the next fallback.
         } catch (_: SecurityException) {
             // Some vendor pages require a system signature; try the next fallback.
+        } catch (_: IllegalStateException) {
+            // Activity launcher may reject launch in an invalid lifecycle state; try the next fallback.
         }
     }
     return null to targets.size

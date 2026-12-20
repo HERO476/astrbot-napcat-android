@@ -36,6 +36,41 @@ import kotlin.coroutines.resumeWithException
 
 data class NapCatContact(val id: String, val name: String, val group: Boolean)
 
+/**
+ * Parses OneBot get_login_info response. status=="ok" with null/missing user_id must stay UNKNOWN
+ * instead of being misread as LOGGED_IN (also blocks stale config-file fallback downstream).
+ */
+internal fun parseNapCatLoginInfoResponse(value: JSONObject): LoginProbeResolution {
+    fun accountValue(raw: Any?): String? = when (raw) {
+        null, JSONObject.NULL -> null
+        else -> raw.toString().trim().takeIf { it.isNotEmpty() && it != "null" }
+    }
+    val data = value.optJSONObject("data")
+    val status = value.optString("status")
+    val retcode = value.optInt("retcode", 0)
+    val message = value.optString("message")
+    val dataAccount = accountValue(data?.opt("user_id")) ?: accountValue(data?.opt("uin"))
+    val fallbackAccount = dataAccount ?: accountValue(value.opt("self_id")) ?: accountValue(value.opt("user_id"))
+    val rawAccount = if (status == "ok") dataAccount else fallbackAccount
+    val account = rawAccount?.takeIf { it.matches(Regex("[0-9]{5,20}")) }
+    return when {
+        status == "ok" && rawAccount == "0" ->
+            LoginProbeResolution(LoginProbeState.LOGGED_OUT, null, null, "user_id=0")
+        status == "ok" && !account.isNullOrBlank() ->
+            LoginProbeResolution(LoginProbeState.LOGGED_IN, account, "onebot-ws", null)
+        status == "ok" ->
+            LoginProbeResolution(LoginProbeState.UNKNOWN, null, null, "status=ok user_id missing")
+        !account.isNullOrBlank() ->
+            LoginProbeResolution(LoginProbeState.LOGGED_IN, account, "onebot-ws", null)
+        status == "failed" && retcode !in 1400..1404 &&
+            (message.contains("login", true) || message.contains("登录")) ->
+            LoginProbeResolution(LoginProbeState.LOGGED_OUT, null, null, "explicit not-logged-in: $message")
+        else ->
+            LoginProbeResolution(LoginProbeState.UNKNOWN, null, null,
+                "login-info empty (status=$status retcode=$retcode)")
+    }
+}
+
 /** Preserves NapCat's full nested cache tree (e.g. cache/session) across upgrades. */
 internal object NapCatFileMigration {
     fun copyCacheTree(
@@ -674,24 +709,7 @@ class NapCatRepository(private val context: Context) {
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         val value = runCatching { JSONObject(text) }.getOrNull() ?: return
                         if (value.optString("echo") != "napcat-status") return
-                        val data = value.optJSONObject("data")
-                        val rawAccount = (data?.opt("user_id") ?: data?.opt("uin") ?: value.opt("self_id"))?.toString()
-                        val account = rawAccount?.takeIf { it.matches(Regex("[0-9]{5,20}")) }
-                        val status = value.optString("status")
-                        val retcode = value.optInt("retcode", 0)
-                        val message = value.optString("message")
-                        val resolution = when {
-                            !account.isNullOrBlank() && account != "0" ->
-                                LoginProbeResolution(LoginProbeState.LOGGED_IN, account, "onebot-ws", null)
-                            rawAccount == "0" && status == "ok" ->
-                                LoginProbeResolution(LoginProbeState.LOGGED_OUT, null, null, "user_id=0")
-                            status == "failed" && retcode !in 1400..1404 &&
-                                (message.contains("login", true) || message.contains("登录")) ->
-                                LoginProbeResolution(LoginProbeState.LOGGED_OUT, null, null, "explicit not-logged-in: $message")
-                            else ->
-                                LoginProbeResolution(LoginProbeState.UNKNOWN, null, null,
-                                    "login-info empty (status=$status retcode=$retcode)")
-                        }
+                        val resolution = parseNapCatLoginInfoResponse(value)
                         if (continuation.isActive) continuation.resume(resolution)
                         webSocket.close(1000, null)
                     }

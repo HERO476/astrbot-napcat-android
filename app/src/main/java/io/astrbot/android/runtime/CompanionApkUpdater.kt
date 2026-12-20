@@ -255,16 +255,6 @@ object CompanionApkUpdater {
         return PermissionFallbackPolicy.ORDER.map { target -> permissionSettingsIntentFor(app, target) }
     }
 
-    /** Resolver-filtered hint list; not used as the sole launch gate. */
-    fun permissionSettingsResolvedIntents(context: Context): List<Intent> {
-        val app = context.applicationContext
-        val resolved = PermissionFallbackPolicy.resolvedOrder { target ->
-            runCatching { app.packageManager.resolveActivity(permissionSettingsIntentFor(app, target), 0) != null }
-                .getOrDefault(false)
-        }
-        return resolved.map { target -> permissionSettingsIntentFor(app, target) }
-    }
-
     private fun permissionSettingsIntentFor(app: Context, target: PermissionSettingsTarget): Intent {
         val action = when (target) {
             PermissionSettingsTarget.UNKNOWN_APP_SOURCES_PACKAGE,
@@ -276,10 +266,6 @@ object CompanionApkUpdater {
             if (target.withPackage) data = Uri.parse("package:${app.packageName}")
         }
     }
-
-    fun permissionSettingsIntent(context: Context): Intent =
-        permissionSettingsResolvedIntents(context).firstOrNull()
-            ?: permissionSettingsIntentFor(context.applicationContext, PermissionFallbackPolicy.ORDER.first())
 
     /** Default on: probe GitHub direct + public mirrors before DownloadManager starts. */
     fun accelerationEnabled(context: Context): Boolean =
@@ -455,7 +441,7 @@ object CompanionApkUpdater {
                 flow(app).handleDownloadOrVerifyFailure(problem, version, expectedSha)
                 return
             }
-            val verified = markVerified(app, pending, file)
+            val verified = markVerified(app, pending, file) ?: return
             launchVerifiedInstaller(app, verified, file)
         } finally {
             verifying.set(false)
@@ -733,7 +719,7 @@ object CompanionApkUpdater {
                 flow(app).handleDownloadOrVerifyFailure(problem, pending.version, pending.sha256)
                 return
             }
-            val ready = markVerified(app, pending, file)
+            val ready = markVerified(app, pending, file) ?: return
             publishReady(ready, file, "下载完成并通过校验，点击「立即安装」继续")
             if (allowAutoInstall) install(app)
         } finally {
@@ -741,7 +727,7 @@ object CompanionApkUpdater {
         }
     }
 
-    private fun verifyFile(app: Context, pending: PendingApkUpdate, file: File): String? = try {
+    private fun verifyFile(app: Context, pending: PendingApkUpdate, file: File): String? = verifyFileGuarded {
         val length = file.length()
         if (pending.size > 0L && length != pending.size) {
             "安装包大小与 Release 记录不一致（$length ≠ ${pending.size} 字节），请重试下载"
@@ -750,11 +736,9 @@ object CompanionApkUpdater {
         } else {
             verifyApk(app, file)
         }
-    } catch (t: Throwable) {
-        "校验安装包失败：${t.message ?: t.javaClass.simpleName}，请重试下载"
     }
 
-    private fun markVerified(app: Context, pending: PendingApkUpdate, file: File): PendingApkUpdate {
+    private fun markVerified(app: Context, pending: PendingApkUpdate, file: File): PendingApkUpdate? {
         val verified = pending.copy(
             apkPath = file.absolutePath,
             ready = true,
@@ -762,7 +746,10 @@ object CompanionApkUpdater {
             verifiedMtime = file.lastModified(),
             verifiedSha = pending.sha256,
         )
-        writeRecord(app, verified)
+        if (!writeRecord(app, verified)) {
+            fail(app, "无法保存校验记录，请重试", verified.version, verified.sha256)
+            return null
+        }
         return verified
     }
 
@@ -1060,14 +1047,37 @@ object CompanionApkUpdater {
             .commit()
         if (!committed) return false
         val saved = readRecord(app) ?: return false
-        return saved.version == record.version && saved.url == record.url && saved.name == record.name &&
-            saved.size == record.size && saved.sha256 == record.sha256 &&
-            saved.selectedUrl == record.selectedUrl && saved.sourceKind == record.sourceKind &&
-            saved.sourceLabel == record.sourceLabel && saved.mirrorRetryDone == record.mirrorRetryDone &&
-            saved.attemptId == record.attemptId
+        return pendingRecordMatches(record, saved)
     }
 
     private fun clearRecord(app: Context) {
         prefs(app).edit().clear().commit()
     }
 }
+
+internal fun verifyFileGuarded(block: () -> String?): String? = try {
+    block()
+} catch (cancellation: CancellationException) {
+    throw cancellation
+} catch (t: Throwable) {
+    "校验安装包失败：${t.message ?: t.javaClass.simpleName}，请重试下载"
+}
+
+internal fun pendingRecordMatches(expected: PendingApkUpdate, saved: PendingApkUpdate): Boolean =
+    saved.version == expected.version &&
+        saved.url == expected.url &&
+        saved.name == expected.name &&
+        saved.size == expected.size &&
+        saved.sha256 == expected.sha256 &&
+        saved.downloadId == expected.downloadId &&
+        saved.apkPath == expected.apkPath &&
+        saved.ready == expected.ready &&
+        saved.verifiedSize == expected.verifiedSize &&
+        saved.verifiedMtime == expected.verifiedMtime &&
+        saved.verifiedSha == expected.verifiedSha &&
+        saved.lastSpeedBytesPerSec == expected.lastSpeedBytesPerSec &&
+        saved.selectedUrl == expected.selectedUrl &&
+        saved.sourceKind == expected.sourceKind &&
+        saved.sourceLabel == expected.sourceLabel &&
+        saved.mirrorRetryDone == expected.mirrorRetryDone &&
+        saved.attemptId == expected.attemptId

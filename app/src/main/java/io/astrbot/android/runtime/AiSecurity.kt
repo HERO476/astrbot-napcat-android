@@ -203,7 +203,9 @@ internal object AiSecurityPolicy {
 internal data class ThinkingStrengthSyncResult(val changed: Boolean, val backedUp: Boolean)
 
 /**
- * Ordered update: stop AstrBot -> verify backup succeeded -> write config -> save SharedPreferences.
+ * Ordered update: stop AstrBot -> read/apply candidate config -> verify backup succeeded ->
+ * write config -> save SharedPreferences. Reading the candidate only after AstrBot stopped avoids
+ * overwriting concurrent AstrBot writes made during the stop window.
  * Backup failure throws and leaves both the original config and the stored preference untouched.
  */
 internal suspend fun syncThinkingStrengthConfig(
@@ -214,15 +216,16 @@ internal suspend fun syncThinkingStrengthConfig(
     savePreference: () -> Unit,
     writeConfig: (File, JSONObject) -> Unit,
 ): ThinkingStrengthSyncResult {
-    val originalText = config.readText().removePrefix("\uFEFF")
-    val candidate = JSONObject(originalText)
-    val changed = AiSecurityPolicy.apply(candidate, strength, preserveExisting = false)
-    if (!changed) {
-        savePreference()
-        return ThinkingStrengthSyncResult(changed = false, backedUp = false)
-    }
     var result: ThinkingStrengthSyncResult? = null
     withStopped {
+        val originalText = config.readText().removePrefix("\uFEFF")
+        val candidate = JSONObject(originalText)
+        val changed = AiSecurityPolicy.apply(candidate, strength, preserveExisting = false)
+        if (!changed) {
+            savePreference()
+            result = ThinkingStrengthSyncResult(changed = false, backedUp = false)
+            return@withStopped
+        }
         val backupOk = runCatching {
             backup.parentFile?.mkdirs()
             check(backup.parentFile?.isDirectory == true)

@@ -44,8 +44,15 @@ internal class DownloadStartScheduler(
             }
         }
         val key = keyOf(pending)
-        val gate = gates.computeIfAbsent(key) { AtomicBoolean(false) }
-        if (!gate.compareAndSet(false, true)) return
+        val gate = synchronized(lock) {
+            val existing = gates[key]
+            if (existing != null) {
+                if (!existing.compareAndSet(false, true)) return
+                existing
+            } else {
+                AtomicBoolean(true).also { gates[key] = it }
+            }
+        }
         scope.launch {
             try {
                 val selected = hooks.resolveSource(pending)
@@ -61,8 +68,10 @@ internal class DownloadStartScheduler(
                     hooks.enqueue(selected)
                 }
             } finally {
-                gate.set(false)
-                gates.remove(key, gate)
+                synchronized(lock) {
+                    gate.set(false)
+                    if (gates[key] === gate) gates.remove(key)
+                }
                 if (allowReschedule) rescheduleIfStuck(hooks)
             }
         }

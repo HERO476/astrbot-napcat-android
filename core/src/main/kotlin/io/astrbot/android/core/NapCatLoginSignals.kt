@@ -17,7 +17,8 @@ fun parseNapCatLogSignal(line: String): NapCatLogSignal {
         expired -> NapCatLogSignal(qrExpired = true)
         line.contains("二维码已被扫描") -> NapCatLogSignal(qrScanned = true)
         line.contains("二维码已保存到") || line.contains("请扫描下面的二维码") -> NapCatLogSignal(qrFresh = true)
-        line.contains("登录成功") -> NapCatLogSignal(loggedInEvent = true)
+        // Require NapCat's [Login] tag so WebUI text such as "登录成功，登录态已保存" is not a login event.
+        Regex("""\[Login\]\s*登录成功""").containsMatchIn(line) -> NapCatLogSignal(loggedInEvent = true)
         line.contains("登录服务已断开") || line.contains("登录已断开") ||
             line.contains("允许重新获取二维码") -> NapCatLogSignal(loggedOutEvent = true)
         else -> NapCatLogSignal()
@@ -49,7 +50,9 @@ fun resolveLoginProbe(
         LoginProbeState.LOGGED_IN, wsAccount, "onebot-ws", wsError)
     LoginProbeState.LOGGED_OUT -> LoginProbeResolution(
         LoginProbeState.LOGGED_OUT, null, null, wsError)
-    LoginProbeState.UNKNOWN -> if (oneBotListening && !configAccount.isNullOrBlank()) {
+    LoginProbeState.UNKNOWN -> if (oneBotListening && !configAccount.isNullOrBlank() &&
+        wsError?.startsWith("status=ok ") != true
+    ) {
         LoginProbeResolution(LoginProbeState.LOGGED_IN, configAccount, "config-file", wsError)
     } else {
         LoginProbeResolution(LoginProbeState.UNKNOWN, null, null, wsError)
