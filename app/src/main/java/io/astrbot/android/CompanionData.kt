@@ -18,6 +18,7 @@ import io.astrbot.android.runtime.RuntimeStore
 import io.astrbot.android.runtime.ensureOpenCodeSessionHeader
 import io.astrbot.android.runtime.ensureOpenCodeSessions
 import io.astrbot.android.runtime.isOpenCodePresetSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -189,9 +190,43 @@ data class ProviderTestResult(
     val latencyMs: Long? = null,
 )
 
+internal fun encodeProviderTestResults(results: Map<String, ProviderTestResult>): String {
+    val root = JSONObject()
+    results.toSortedMap().forEach { (id, result) ->
+        val item = JSONObject()
+            .put("ok", result.ok)
+            .put("message", result.message)
+        result.latencyMs?.let { item.put("latencyMs", it) }
+        root.put(id, item)
+    }
+    return root.toString()
+}
+
+internal fun decodeProviderTestResults(raw: String?): Map<String, ProviderTestResult> {
+    if (raw.isNullOrBlank()) return emptyMap()
+    return runCatching {
+        val root = JSONObject(raw)
+        val out = linkedMapOf<String, ProviderTestResult>()
+        for (key in root.keys()) {
+            val id = key.takeIf { it.isNotBlank() } ?: continue
+            val item = root.optJSONObject(key) ?: continue
+            val latency = if (item.has("latencyMs") && !item.isNull("latencyMs")) item.optLong("latencyMs") else null
+            out[id] = ProviderTestResult(
+                ok = item.optBoolean("ok", false),
+                message = item.optString("message"),
+                latencyMs = latency,
+            )
+        }
+        out
+    }.getOrDefault(emptyMap())
+}
+
 class CompanionProviderRepository(private val context: Context) {
     val secrets = CompanionSecretStore(context)
     private val mutex = Mutex()
+    private val testMutex = Mutex()
+    private val testResultLock = Any()
+    private val testPrefs = context.getSharedPreferences("companion_provider_tests", Context.MODE_PRIVATE)
     private val dataDir = File(context.filesDir, "persistent/astrbot/data")
     private val configFile = File(dataDir, "cmd_config.json")
     private val presetFile by lazy {
@@ -208,6 +243,11 @@ class CompanionProviderRepository(private val context: Context) {
     private val testResults = mutableMapOf<String, ProviderTestResult>()
     private val mutableSnapshot = MutableStateFlow(ProviderSnapshot())
     val snapshot: StateFlow<ProviderSnapshot> = mutableSnapshot.asStateFlow()
+
+    init {
+        decodeProviderTestResults(runCatching { testPrefs.getString(KEY_PROVIDER_TEST_RESULTS, null) }.getOrNull())
+            .forEach { (id, result) -> testResults[id] = result }
+    }
     private val client by lazy {
         OkHttpClient.Builder()
             .connectTimeout(8, TimeUnit.SECONDS)
@@ -273,8 +313,18 @@ class CompanionProviderRepository(private val context: Context) {
             models = models,
             configReady = configFile.isFile,
             keyConfigured = keys,
-            testResults = testResults.toMap(),
+            testResults = synchronized(testResultLock) { testResults.toMap() },
         )
+    }
+
+    /** Writes one connectivity result back into the snapshot and persists it immediately. */
+    internal fun recordTestResult(providerId: String, result: ProviderTestResult) {
+        synchronized(testResultLock) {
+            testResults[providerId] = result
+            val encoded = encodeProviderTestResults(testResults)
+            runCatching { testPrefs.edit().putString(KEY_PROVIDER_TEST_RESULTS, encoded).commit() }
+            mutableSnapshot.value = mutableSnapshot.value.copy(testResults = testResults.toMap())
+        }
     }
 
     fun keyFor(sourceId: String): String? = secrets.get(keyName(sourceId))
@@ -482,44 +532,51 @@ class CompanionProviderRepository(private val context: Context) {
         }
     }
 
-    suspend fun testConnection(providerId: String): ProviderTestResult = withContext(Dispatchers.IO) {
-        val snap = snapshot.value
-        val model = snap.models.firstOrNull { it.id == providerId }
-            ?: return@withContext ProviderTestResult(false, "未找到模型")
-        val source = snap.sources.firstOrNull { it.id == model.sourceId }
-            ?: return@withContext ProviderTestResult(false, "未找到来源")
-        val key = keyFor(source.id)
-        if (key.isNullOrBlank()) {
-            return@withContext ProviderTestResult(false, "请先填写 API Key")
-        }
-        if (!source.apiBase.startsWith("https://") || model.model.isBlank()) {
-            return@withContext ProviderTestResult(false, "Base URL 或模型 ID 无效")
-        }
-        val started = System.currentTimeMillis()
-        val customHeaders = source.extra.optJSONObject("custom_headers")?.let { JSONObject(it.toString()) } ?: JSONObject()
-        if (isOpenCodePresetSource(source.id) && customHeaders.optString(OPENCODE_SESSION_HEADER).isBlank()) {
-            customHeaders.put(OPENCODE_SESSION_HEADER, withContext(Dispatchers.IO) { OpenCodeSessionStore.get(context) })
-        }
-        val inference = buildProviderInferenceRequest(source.type, source.apiBase, model.model, key, customHeaders)
-        val result = try {
-            val requestBuilder = Request.Builder().url(inference.url)
-            inference.headers.forEach { (name, value) -> requestBuilder.header(name, value) }
-            val request = requestBuilder.post(inference.body.toRequestBody("application/json".toMediaType())).build()
-            client.newCall(request).execute().use { response ->
-                val code = response.code
-                val body = response.body?.string().orEmpty()
-                val latency = System.currentTimeMillis() - started
-                providerTestResultForResponse(code, body, latency)
+    suspend fun testConnection(providerId: String): ProviderTestResult = testMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val snap = snapshot.value
+            val model = snap.models.firstOrNull { it.id == providerId }
+                ?: return@withContext ProviderTestResult(false, "未找到模型").also { recordTestResult(providerId, it) }
+            val source = snap.sources.firstOrNull { it.id == model.sourceId }
+                ?: return@withContext ProviderTestResult(false, "未找到来源").also { recordTestResult(providerId, it) }
+            val key = keyFor(source.id)
+            if (key.isNullOrBlank()) {
+                return@withContext ProviderTestResult(false, "请先填写 API Key").also { recordTestResult(providerId, it) }
             }
-        } catch (timeout: java.net.SocketTimeoutException) {
-            ProviderTestResult(false, "连接超时（8 秒）", System.currentTimeMillis() - started)
-        } catch (io: java.io.IOException) {
-            ProviderTestResult(false, "网络不可达：${io.message ?: "连接失败"}", System.currentTimeMillis() - started)
-        } catch (t: Throwable) {
-            ProviderTestResult(false, "连通测试失败：${t.message ?: t.javaClass.simpleName}", System.currentTimeMillis() - started)
+            if (!source.apiBase.startsWith("https://") || model.model.isBlank()) {
+                return@withContext ProviderTestResult(false, "Base URL 或模型 ID 无效").also { recordTestResult(providerId, it) }
+            }
+            val started = System.currentTimeMillis()
+            val customHeaders = source.extra.optJSONObject("custom_headers")?.let { JSONObject(it.toString()) } ?: JSONObject()
+            if (isOpenCodePresetSource(source.id) && customHeaders.optString(OPENCODE_SESSION_HEADER).isBlank()) {
+                customHeaders.put(OPENCODE_SESSION_HEADER, withContext(Dispatchers.IO) { OpenCodeSessionStore.get(context) })
+            }
+            val inference = buildProviderInferenceRequest(source.type, source.apiBase, model.model, key, customHeaders)
+            val result = try {
+                val requestBuilder = Request.Builder().url(inference.url)
+                inference.headers.forEach { (name, value) -> requestBuilder.header(name, value) }
+                val request = requestBuilder.post(inference.body.toRequestBody("application/json".toMediaType())).build()
+                client.newCall(request).execute().use { response ->
+                    val code = response.code
+                    val body = response.body?.string().orEmpty()
+                    val latency = System.currentTimeMillis() - started
+                    providerTestResultForResponse(code, body, latency)
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (timeout: java.net.SocketTimeoutException) {
+                ProviderTestResult(false, "连接超时（8 秒）", System.currentTimeMillis() - started)
+            } catch (io: java.io.IOException) {
+                ProviderTestResult(false, "网络不可达：${io.message ?: "连接失败"}", System.currentTimeMillis() - started)
+            } catch (t: Throwable) {
+                ProviderTestResult(false, "连通测试失败：${t.message ?: t.javaClass.simpleName}", System.currentTimeMillis() - started)
+            }
+            recordTestResult(providerId, result)
+            result
         }
-        testResults[providerId] = result
-        mutableSnapshot.value = mutableSnapshot.value.copy(testResults = testResults.toMap())
-        result
+    }
+
+    companion object {
+        private const val KEY_PROVIDER_TEST_RESULTS = "provider_test_results"
     }
 }

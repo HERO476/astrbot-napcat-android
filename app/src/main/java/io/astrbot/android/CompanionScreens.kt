@@ -45,8 +45,10 @@ import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.UpdateDownloadBackgroundPolicy
 import io.astrbot.android.core.ServiceId
 import io.astrbot.android.runtime.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,8 +109,35 @@ internal fun AiScreen(
     var addingModelSourceId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingKeySourceId by rememberSaveable { mutableStateOf<String?>(null) }
     var addingSource by rememberSaveable { mutableStateOf(false) }
+    var autoProgress by remember { mutableStateOf(AiModelAutoTestProgress()) }
+    val autoTester = remember(repo) {
+        AiModelAutoTester(
+            testOne = { model ->
+                try {
+                    repo.testConnection(model.id)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (t: Throwable) {
+                    ProviderTestResult(false, "连通测试失败：${t.message ?: t.javaClass.simpleName}")
+                        .also { repo.recordTestResult(model.id, it) }
+                }
+            },
+            labelOf = { model ->
+                val sourceName = repo.snapshot.value.sources.firstOrNull { it.id == model.sourceId }
+                    ?.provider?.takeIf { it.isNotBlank() } ?: model.sourceId
+                "$sourceName · ${model.model.ifBlank { model.id }}"
+            },
+            onProgress = { autoProgress = it },
+        )
+    }
 
-    LaunchedEffect(Unit) { runCatching { repo.refresh() } }
+    LaunchedEffect(autoTester) {
+        runCatching { repo.refresh() }
+        // Collect snapshot updates (page load + refresh + each persisted result) and run untested models serially.
+        repo.snapshot.collect { current ->
+            autoTester.runAuto(current.models, current.testResults.keys)
+        }
+    }
 
     val sourceList: @Composable () -> Unit = {
         if (snapshot.sources.isEmpty()) {
@@ -168,12 +197,20 @@ internal fun AiScreen(
                                     )
                                 }
                             }
-                            snapshot.testResults[model.id]?.let { result ->
+                            val testResult = snapshot.testResults[model.id]
+                            if (testResult != null) {
                                 Text(
-                                    (if (result.ok) "✓ " else "✗ ") + result.message +
-                                        (result.latencyMs?.let { "（${it} ms）" } ?: ""),
+                                    (if (testResult.ok) "✓ " else "✗ ") + testResult.message +
+                                        (testResult.latencyMs?.let { "（${it} ms）" } ?: ""),
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (result.ok) Color(0xFF159B71) else MaterialTheme.colorScheme.error,
+                                    color = if (testResult.ok) Color(0xFF159B71) else MaterialTheme.colorScheme.error,
+                                )
+                            } else {
+                                val testingNow = autoProgress.running && autoProgress.currentModelId == model.id
+                                Text(
+                                    if (testingNow) "正在测试…" else "尚未测试",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (testingNow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             if (!expanded) {
@@ -221,9 +258,23 @@ internal fun AiScreen(
                 snapshot.error?.let { ManagerNotice("AI 配置错误", it.take(200), true) {} }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    ManagerActionButton("刷新", { scope.launch { repo.refresh() } }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
+                    ManagerActionButton("刷新", { scope.launch { runCatching { repo.refresh() } } }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
                     ManagerActionButton("添加自定义来源", { addingSource = true }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy)
                 }
+                AiAutoTestControls(
+                    progress = autoProgress,
+                    enabled = !busy && !autoProgress.running && snapshot.models.isNotEmpty(),
+                    onRunManual = {
+                        scope.launch {
+                            busy = true
+                            try {
+                                autoTester.runManual(repo.snapshot.value.models)
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                )
                 sourceList()
             }
             Column(
@@ -265,9 +316,23 @@ internal fun AiScreen(
             snapshot.error?.let { ManagerNotice("AI 配置错误", it.take(200), true) {} }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ManagerActionButton("刷新", { scope.launch { repo.refresh() } }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
+                ManagerActionButton("刷新", { scope.launch { runCatching { repo.refresh() } } }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
                 ManagerActionButton("添加自定义来源", { addingSource = true }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy)
             }
+            AiAutoTestControls(
+                progress = autoProgress,
+                enabled = !busy && !autoProgress.running && snapshot.models.isNotEmpty(),
+                onRunManual = {
+                    scope.launch {
+                        busy = true
+                        try {
+                            autoTester.runManual(repo.snapshot.value.models)
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+            )
             sourceList()
         }
     }
@@ -293,6 +358,36 @@ internal fun AiScreen(
     }
     if (addingSource) {
         AddSourceDialog(repo, onDismiss = { addingSource = false }, onDone = { msg -> addingSource = false; onMessage(msg) })
+    }
+}
+
+@Composable
+private fun AiAutoTestControls(
+    progress: AiModelAutoTestProgress,
+    enabled: Boolean,
+    onRunManual: () -> Unit,
+) {
+    ManagerSection("自动测试") {
+        ManagerActionButton("自动测试", onRunManual, Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = enabled)
+        Text(
+            "进入页面或数据刷新后自动依次测试所有「尚未测试」的模型；同一页面会话内每项只自动测一次，失败项保持失败、不自动无限重试；测试串行执行。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (progress.running) {
+            val total = progress.total.coerceAtLeast(0)
+            val fraction = if (total > 0) progress.completed.toFloat() / total else 0f
+            LinearProgressIndicator(progress = { fraction.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            Text(
+                "正在${if (progress.mode == AiModelAutoTestMode.MANUAL) "手动" else "自动"}测试 " +
+                    "${progress.completed + 1}/$total：${progress.currentLabel.orEmpty()}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        } else if (progress.total > 0 && !progress.lastMessage.isNullOrBlank()) {
+            Text(progress.lastMessage, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -337,11 +432,14 @@ private fun ExpandedAiEditor(
         StatusLine("当前密钥", repo.maskedKey(source.id), true)
         Text("保存时若 AstrBot 正在运行会先停止，写入读回后自动重启。", style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
-        testResult?.let { result ->
-            Text((if (result.ok) "✓ " else "✗ ") + result.message +
-                (result.latencyMs?.let { "（${it} ms）" } ?: ""),
+        if (testResult != null) {
+            Text((if (testResult.ok) "✓ " else "✗ ") + testResult.message +
+                (testResult.latencyMs?.let { "（${it} ms）" } ?: ""),
                 style = MaterialTheme.typography.bodySmall,
-                color = if (result.ok) Color(0xFF159B71) else MaterialTheme.colorScheme.error)
+                color = if (testResult.ok) Color(0xFF159B71) else MaterialTheme.colorScheme.error)
+        } else {
+            Text("尚未测试", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         ManagerActionButton("保存模型", {
             val timeoutValue = timeout.trim().toIntOrNull()
