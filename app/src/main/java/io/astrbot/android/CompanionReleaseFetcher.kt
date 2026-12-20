@@ -30,23 +30,23 @@ internal class CompanionReleaseFetcher(
     private val currentVersion: String,
     private val userAgent: String,
 ) {
-    suspend fun fetch(authToken: String?): CompanionUpdateResult {
+    suspend fun fetch(): CompanionUpdateResult {
         val now = System.currentTimeMillis()
         val candidates = mutableListOf<CompanionReleaseCandidate>()
         var page = 1
         var lastHttpCode: Int? = null
         while (true) {
-            val builder = Request.Builder().url("$releasesUrl&page=$page")
+            val request = Request.Builder().url("$releasesUrl&page=$page")
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", userAgent)
-            if (!authToken.isNullOrBlank()) builder.header("Authorization", "Bearer $authToken")
-            val response = executeCancellable(builder.build())
+                .build()
+            val response = executeCancellable(request)
             try {
                 val code = response.code
                 lastHttpCode = code
                 if (code == 401) {
-                    return CompanionUpdateResult("error", "GitHub 返回 HTTP 401：Token 无效或已过期", releaseUrl = releasePage,
-                        checkedAtMillis = now, httpCode = code)
+                    return CompanionUpdateResult("error", "GitHub 返回 HTTP 401：未授权或请求被拒绝，请稍后重试",
+                        releaseUrl = releasePage, checkedAtMillis = now, httpCode = code)
                 }
                 if (code == 403 || code == 429) {
                     val remaining = response.header("X-RateLimit-Remaining")
@@ -59,7 +59,7 @@ internal class CompanionReleaseFetcher(
                         else -> ""
                     }
                     val message = if (limited) {
-                        "GitHub API 限流（HTTP $code）$waitText；可稍后重试，或填写 Token 提高限额"
+                        "GitHub API 限流（HTTP $code）$waitText；请稍后重试，或点击「前往 GitHub」打开发布页"
                     } else {
                         "GitHub 返回 HTTP $code：无权限或仓库不可访问，可打开发布页查看"
                     }
@@ -115,7 +115,7 @@ internal class CompanionReleaseFetcher(
         val selectedApk = if (hasUpdate) CompanionReleaseAssetSelector.selectArm64Apk(best.assets) else null
         val checksumUrl = selectedApk?.checksumUrl.orEmpty()
         val expectedSha256 = if (checksumUrl.isNotBlank()) {
-            fetchChecksum(checksumUrl, authToken, selectedApk?.name)
+            fetchChecksum(checksumUrl, selectedApk?.name)
         } else {
             ""
         }
@@ -149,12 +149,11 @@ internal class CompanionReleaseFetcher(
         return result
     }
 
-    private suspend fun fetchChecksum(url: String, authToken: String?, apkName: String?): String {
+    private suspend fun fetchChecksum(url: String, apkName: String?): String {
         if (!url.startsWith("https://") || url.length > 4096) return ""
         return try {
-            val builder = Request.Builder().url(url).header("User-Agent", userAgent)
-            if (!authToken.isNullOrBlank()) builder.header("Authorization", "Bearer $authToken")
-            val response = executeCancellable(builder.build())
+            val request = Request.Builder().url(url).header("User-Agent", userAgent).build()
+            val response = executeCancellable(request)
             try {
                 if (!response.isSuccessful) return ""
                 val body = response.body?.string().orEmpty().take(64 * 1024)

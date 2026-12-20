@@ -42,6 +42,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import io.astrbot.android.core.ApkUpdateUiPolicy
 import io.astrbot.android.core.PermissionFallbackPolicy
 import io.astrbot.android.core.ProcessState
+import io.astrbot.android.core.UpdateDownloadBackgroundPolicy
 import io.astrbot.android.core.ServiceId
 import io.astrbot.android.runtime.*
 import kotlinx.coroutines.Dispatchers
@@ -1811,9 +1812,8 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
     val scope = rememberCoroutineScope()
     val state by CompanionUpdateRuntime.state.collectAsStateWithLifecycle()
     val apkState by CompanionApkUpdater.state.collectAsStateWithLifecycle()
-    var tokenConfigured by remember { mutableStateOf(repo.tokenConfigured()) }
-    var showTokenDialog by rememberSaveable { mutableStateOf(false) }
-    var tokenInput by rememberSaveable { mutableStateOf("") }
+    var accelerationEnabled by remember { mutableStateOf(CompanionApkUpdater.accelerationEnabled(context)) }
+    var notificationsGranted by remember { mutableStateOf(permissionNotifications(context)) }
     val result = state.result
     var lastPermissionNonce by rememberSaveable { mutableStateOf(0L) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -1836,10 +1836,20 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) CompanionApkUpdater.onResume(context)
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsGranted = permissionNotifications(context)
+                CompanionApkUpdater.onResume(context)
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    fun openNotificationSettings() {
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure { toast(context, "无法打开通知设置") }
     }
     // State-driven permission launch: the click callback never jumps to settings directly.
     LaunchedEffect(apkState.permissionPromptNonce, apkState.phase, apkState.version) {
@@ -1906,6 +1916,27 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
             Text("手动检查始终可用；发现新版本后可在下方结果卡片直接「立即更新」，也可点击「获取新版本」打开发布页手动下载。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        ManagerSection("下载加速") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("下载加速（自动选择最快源）", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                    Text("默认开启：下载前并发测速，在 GitHub 直连与公开加速镜像中选择最快源；关闭后仅 GitHub 直连。仅用于公开 Release 资产，不发送用户数据；无 SHA-256 或测速失败时自动走直连。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(
+                    checked = accelerationEnabled,
+                    onCheckedChange = { enabled ->
+                        accelerationEnabled = enabled
+                        CompanionApkUpdater.setAccelerationEnabled(context, enabled)
+                        onMessage(if (enabled) "已开启下载加速（自动选择最快源）" else "已切换为仅 GitHub 直连")
+                    },
+                )
+            }
+            Text("当前策略：${if (accelerationEnabled) "下载加速（自动选择最快源）" else "仅 GitHub 直连"}。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(UpdateDownloadBackgroundPolicy.BACKGROUND_NOTE,
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         result?.let { r ->
             ManagerSection("检查结果") {
                 StatusLine("状态", when (r.state) {
@@ -1931,7 +1962,7 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                     }
                 }
                 r.checkedAtMillis.takeIf { it > 0L }?.let { StatusLine("结果时间", formatUpdateTime(it), null) }
-                if (r.rateLimited) StatusLine("限流", "GitHub API 已限流，请稍后重试或填写 Token 提高限额", false)
+                if (r.rateLimited) StatusLine("限流", "GitHub API 已限流，请稍后重试或点击「前往 GitHub」打开发布页", false)
                 Text(r.message, style = MaterialTheme.typography.bodyMedium,
                     color = if (r.state == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
                 r.notes?.takeIf { it.isNotBlank() }?.let { notes ->
@@ -1987,6 +2018,8 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                             ApkUpdatePhase.DOWNLOADING -> {
                                 val total = activeState.totalBytes.coerceAtLeast(r.downloadSize)
                                 val downloaded = activeState.bytesDownloaded.coerceAtLeast(0L)
+                                StatusLine("下载源", activeState.sourceLabel.ifBlank { "GitHub 直连" }, null)
+                                StatusLine("下载速度", CompanionApkUpdater.formatSpeed(activeState.speedBytesPerSec), null)
                                 if (total > 0L) {
                                     val fraction = (downloaded.toDouble() / total.toDouble()).coerceIn(0.0, 1.0).toFloat()
                                     LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
@@ -1997,6 +2030,13 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                                     LinearProgressIndicator(Modifier.fillMaxWidth())
                                     Text("正在下载：${CompanionApkUpdater.formatBytes(downloaded)}",
                                         style = MaterialTheme.typography.bodySmall)
+                                }
+                                val notificationHint = UpdateDownloadBackgroundPolicy.notificationHint(notificationsGranted)
+                                if (notificationHint != null) {
+                                    Text(notificationHint,
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                    ManagerActionButton("去授权通知", { openNotificationSettings() },
+                                        Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                     ManagerActionButton("取消下载", {
@@ -2037,47 +2077,5 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                 }
             }
         }
-        ManagerSection("GitHub Token（可选）") {
-            StatusLine("Token 状态", if (tokenConfigured) "已配置（Keystore 加密）" else "未配置（公开仓库可匿名检查）", tokenConfigured)
-            Text("当前发布仓库公开，无需 Token 即可匿名检查；Token 仅在需要访问私有 Release 或提高 GitHub API 限额时填写。Token 使用 Android Keystore AES-GCM 加密保存在本机，不写入日志。",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ManagerActionButton(if (tokenConfigured) "更新 Token" else "填写 Token（可选）", { showTokenDialog = true },
-                    Modifier.weight(1f), ActionTone.NEUTRAL)
-                if (tokenConfigured) {
-                    ManagerActionButton("清除 Token", {
-                        repo.clearToken()
-                        tokenConfigured = false
-                        onMessage("已清除 GitHub Token（后续将匿名检查）")
-                    }, Modifier.weight(1f), ActionTone.STOP)
-                }
-            }
-        }
-    }
-    if (showTokenDialog) {
-        var working by remember { mutableStateOf(false) }
-        AlertDialog(
-            modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
-            onDismissRequest = { if (!working) showTokenDialog = false },
-            title = { Text("设置 GitHub Token（可选）") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Token 使用 Android Keystore AES-GCM 加密存储，仅用于访问私有 Release 或提高 API 限额；公开仓库不填也能检查更新。",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    OutlinedTextField(tokenInput, { tokenInput = it }, label = { Text("GitHub Personal Access Token") }, singleLine = true,
-                        visualTransformation = PasswordVisualTransformation())
-                }
-            },
-            confirmButton = {
-                TouchTextButton(enabled = !working && tokenInput.isNotBlank(), onClick = {
-                    working = true
-                    repo.saveToken(tokenInput)
-                        .onSuccess { tokenConfigured = true; showTokenDialog = false; onMessage("Token 已加密保存") }
-                        .onFailure { onMessage(it.message ?: "保存 Token 失败") }
-                    working = false
-                }) { Text("保存") }
-            },
-            dismissButton = { TouchTextButton(onClick = { showTokenDialog = false }, enabled = !working) { Text("取消") } },
-        )
     }
 }

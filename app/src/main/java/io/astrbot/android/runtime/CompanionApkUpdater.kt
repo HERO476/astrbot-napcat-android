@@ -22,6 +22,10 @@ import io.astrbot.android.CompanionUpdateResult
 import io.astrbot.android.core.CompanionVersion
 import io.astrbot.android.core.PermissionFallbackPolicy
 import io.astrbot.android.core.PermissionSettingsTarget
+import io.astrbot.android.core.UpdateDownloadAccelerationPolicy
+import io.astrbot.android.core.UpdateDownloadBackgroundPolicy
+import io.astrbot.android.core.UpdateDownloadSourceKind
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,6 +59,8 @@ data class ApkUpdateState(
     val permissionGranted: Boolean = false,
     val permissionPromptNonce: Long = 0L,
     val permissionHint: String = "",
+    val sourceLabel: String = "",
+    val speedBytesPerSec: Long = 0L,
 )
 
 private data class DownloadSnapshot(
@@ -77,6 +83,7 @@ private data class DownloadSnapshot(
 object CompanionApkUpdater {
     const val EXPECTED_PACKAGE = "io.github.hero476.astrbot"
     private const val PREFS = "companion_apk_update"
+    private const val SETTINGS_PREFS = "companion_update_download"
     private const val KEY_VERSION = "version"
     private const val KEY_URL = "url"
     private const val KEY_NAME = "name"
@@ -88,17 +95,25 @@ object CompanionApkUpdater {
     private const val KEY_VERIFIED_SIZE = "verified_size"
     private const val KEY_VERIFIED_MTIME = "verified_mtime"
     private const val KEY_VERIFIED_SHA = "verified_sha"
+    private const val KEY_SELECTED_URL = "selected_url"
+    private const val KEY_SOURCE_KIND = "source_kind"
+    private const val KEY_SOURCE_LABEL = "source_label"
+    private const val KEY_MIRROR_RETRY_DONE = "mirror_retry_done"
+    private const val KEY_LAST_SPEED = "last_speed"
+    private const val KEY_ATTEMPT_ID = "attempt_id"
+    private const val KEY_ACCELERATE = "accelerate_download"
     private const val MIN_FREE_SPACE = 64L * 1024 * 1024
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(ApkUpdateState())
     val state: StateFlow<ApkUpdateState> = _state.asStateFlow()
     private val lock = Any()
-    private val downloadControl = Any()
     private val flowLock = Any()
     private val receiverRegistered = AtomicBoolean(false)
     private val foregroundObserverStarted = AtomicBoolean(false)
     private val preparingRequest = AtomicBoolean(false)
+    private val downloadScheduler = DownloadStartScheduler(scope)
+    private val downloadAttemptCounter = AtomicLong(0L)
     private val permissionPromptCounter = AtomicLong(0L)
     private val consumedPermissionPromptNonce = AtomicLong(0L)
     private val verifying = AtomicBoolean(false)
@@ -266,6 +281,14 @@ object CompanionApkUpdater {
         permissionSettingsResolvedIntents(context).firstOrNull()
             ?: permissionSettingsIntentFor(context.applicationContext, PermissionFallbackPolicy.ORDER.first())
 
+    /** Default on: probe GitHub direct + public mirrors before DownloadManager starts. */
+    fun accelerationEnabled(context: Context): Boolean =
+        settingsPrefs(context.applicationContext).getBoolean(KEY_ACCELERATE, true)
+
+    fun setAccelerationEnabled(context: Context, enabled: Boolean) {
+        settingsPrefs(context.applicationContext).edit().putBoolean(KEY_ACCELERATE, enabled).apply()
+    }
+
     fun cancelDownload(context: Context) {
         val app = context.applicationContext
         scope.launch(Dispatchers.IO) { cancelDownloadInternal(app) }
@@ -311,9 +334,13 @@ object CompanionApkUpdater {
             name = safeFileName(name, version),
             size = result.downloadSize.coerceAtLeast(0L),
             sha256 = sha256,
+            attemptId = nextAttemptId(),
         )
         flow(app).prepare(record)
     }
+
+    private fun nextAttemptId(): String =
+        "${System.currentTimeMillis()}-${downloadAttemptCounter.incrementAndGet()}"
 
     private fun onPermissionResultInternal(app: Context) {
         flow(app).onPermissionResult()
@@ -357,6 +384,8 @@ object CompanionApkUpdater {
         fail = { message, version, sha256 -> fail(app, message, version, sha256) },
         nextPromptNonce = { permissionPromptCounter.incrementAndGet() },
         lock = flowLock,
+        discard = { record -> discardDownload(app, record) },
+        clearRecord = { clearRecord(app) },
     )
 
     private fun cancelDownloadInternal(app: Context) {
@@ -367,16 +396,7 @@ object CompanionApkUpdater {
         val file = record?.apkPath?.takeIf { it.isNotBlank() }?.let(::File)
             ?: _state.value.apkPath.takeIf { it.isNotBlank() }?.let(::File)
         if (file != null) runCatching { if (file.exists()) file.delete() }
-        val version = _state.value.version.ifBlank { record?.version.orEmpty() }
-        val sha = record?.sha256 ?: _state.value.expectedSha256
-        clearRecord(app)
-        _state.value = ApkUpdateState(
-            phase = ApkUpdatePhase.FAILED,
-            version = version,
-            message = "已取消下载，可点击「重试下载」重新开始",
-            error = "已取消下载",
-            expectedSha256 = sha,
-        )
+        flow(app).cancel()
     }
 
     private fun installInternal(app: Context) {
@@ -402,6 +422,7 @@ object CompanionApkUpdater {
                 apkPath = file.absolutePath,
                 expectedSha256 = expectedSha,
                 packageSize = file.length(),
+                sourceLabel = (record?.sourceLabel ?: current.sourceLabel).ifBlank { UpdateDownloadSourceKind.DIRECT.label },
             )
             return
         }
@@ -420,6 +441,7 @@ object CompanionApkUpdater {
             apkPath = file.absolutePath,
             expectedSha256 = expectedSha,
             packageSize = file.length(),
+            sourceLabel = record?.sourceLabel ?: current.sourceLabel,
         )
         if (!verifying.compareAndSet(false, true)) return
         try {
@@ -430,7 +452,7 @@ object CompanionApkUpdater {
                 )
             val problem = verifyFile(app, pending, file)
             if (problem != null) {
-                fail(app, problem, version, expectedSha, deleteFile = file)
+                flow(app).handleDownloadOrVerifyFailure(problem, version, expectedSha)
                 return
             }
             val verified = markVerified(app, pending, file)
@@ -460,81 +482,147 @@ object CompanionApkUpdater {
     }
 
     private fun startDownload(app: Context, pending: PendingApkUpdate) {
-        synchronized(downloadControl) {
-            val currentRecord = readRecord(app)
-            if (currentRecord != null && currentRecord.version == pending.version && currentRecord.url == pending.url) {
-                if (currentRecord.ready) {
-                    val file = currentRecord.apkPath.takeIf { it.isNotBlank() }?.let(::File)
-                    if (file != null && isVerifiedCacheValid(currentRecord, file)) publishReady(currentRecord, file)
-                    return
-                }
-                if (currentRecord.downloadId > 0L) {
-                    // Another entry point (broadcast/onResume/permission callback) already enqueued it.
-                    return
-                }
-            }
-            val manager = app.getSystemService(DownloadManager::class.java)
-            if (manager == null) {
-                fail(app, "系统下载服务不可用", pending.version, pending.sha256)
-                return
-            }
-            val dir = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-            if (dir == null) {
-                fail(app, "外部存储不可用，无法下载更新包", pending.version, pending.sha256)
-                return
-            }
-            if (!dir.exists() && !dir.mkdirs()) {
-                fail(app, "无法创建更新下载目录", pending.version, pending.sha256)
-                return
-            }
-            if (pending.size > 0L) {
-                val usable = runCatching { dir.usableSpace }.getOrDefault(Long.MAX_VALUE)
-                if (usable in 1 until pending.size + MIN_FREE_SPACE) {
-                    fail(app, "存储空间不足，无法下载 ${formatBytes(pending.size)} 的更新包", pending.version, pending.sha256)
-                    return
-                }
-            }
-            val target = File(dir, pending.name)
-            if (target.exists()) runCatching { target.delete() }
-            removeDownloadTask(app, pending.downloadId)
-            val request = runCatching {
-                DownloadManager.Request(Uri.parse(pending.url))
-                    .setTitle("伴星 v${pending.version}")
-                    .setDescription("正在下载更新安装包")
-                    .setMimeType("application/vnd.android.package-archive")
-                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                    .setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, pending.name)
-                    .setAllowedOverMetered(true)
-                    .setAllowedOverRoaming(false)
-            }.getOrElse {
-                fail(app, "外部存储不可用，无法下载更新包", pending.version, pending.sha256)
-                return
-            }
-            val id = runCatching { manager.enqueue(request) }.getOrElse { error ->
-                fail(app, "无法开始下载：${error.message ?: error.javaClass.simpleName}", pending.version, pending.sha256)
-                return
-            }
-            val updated = pending.copy(downloadId = id, apkPath = target.absolutePath, ready = false)
-            writeRecord(app, updated)
-            _state.value = ApkUpdateState(
-                phase = ApkUpdatePhase.DOWNLOADING,
-                version = updated.version,
-                message = "正在下载更新包…",
-                bytesDownloaded = 0L,
-                totalBytes = updated.size,
-                downloadId = id,
-                apkPath = updated.apkPath,
-                expectedSha256 = updated.sha256,
-                packageSize = updated.size,
+        downloadScheduler.start(
+            pending,
+            DownloadStartScheduler.Hooks(
+                readRecord = { readRecord(app) },
+                currentState = { _state.value },
+                isReadyValid = { record ->
+                    val file = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+                    file != null && isVerifiedCacheValid(record, file)
+                },
+                publishReady = { record ->
+                    val file = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+                    if (file != null && file.isFile) publishReady(record, file)
+                },
+                resolveSource = { record -> resolveDownloadSource(app, record) },
+                enqueue = { record -> enqueueSelectedDownload(app, record) },
+            ),
+        )
+    }
+
+    /** Probes direct + mirror candidates (unless already selected) and returns the chosen source. */
+    private suspend fun resolveDownloadSource(app: Context, pending: PendingApkUpdate): PendingApkUpdate {
+        if (pending.selectedUrl.isNotBlank()) return pending
+        val candidates = UpdateDownloadAccelerationPolicy.candidates(
+            directUrl = pending.url,
+            sha256 = pending.sha256,
+            size = pending.size,
+            enabled = accelerationEnabled(app),
+        )
+        if (candidates.size <= 1) {
+            val direct = candidates.first()
+            return pending.copy(
+                selectedUrl = direct.url,
+                sourceKind = direct.kind.id,
+                sourceLabel = direct.label,
             )
-            pollProgress(app, updated)
         }
+        _state.update {
+            if (it.version == pending.version) it.copy(
+                phase = ApkUpdatePhase.DOWNLOADING,
+                message = "正在测速选择最快下载源…",
+                sourceLabel = "正在选择下载源…",
+                speedBytesPerSec = 0L,
+            ) else it
+        }
+        val selected = try {
+            UpdateDownloadAccelerationPolicy.selectSource(candidates) { candidate ->
+                UpdateDownloadProber.probe(candidate, pending.size)
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Throwable) {
+            // Probe failures must never block the update: fall back to GitHub direct.
+            candidates.first()
+        }
+        return pending.copy(
+            selectedUrl = selected.url,
+            sourceKind = selected.kind.id,
+            sourceLabel = selected.label,
+        )
+    }
+
+    private fun enqueueSelectedDownload(app: Context, selected: PendingApkUpdate) {
+        val pending = selected.copy(url = selected.selectedUrl.ifBlank { selected.url })
+        val manager = app.getSystemService(DownloadManager::class.java)
+        if (manager == null) {
+            fail(app, "系统下载服务不可用", pending.version, pending.sha256)
+            return
+        }
+        val dir = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        if (dir == null) {
+            fail(app, "外部存储不可用，无法下载更新包", pending.version, pending.sha256)
+            return
+        }
+        if (!dir.exists() && !dir.mkdirs()) {
+            fail(app, "无法创建更新下载目录", pending.version, pending.sha256)
+            return
+        }
+        if (pending.size > 0L) {
+            val usable = runCatching { dir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+            if (usable in 1 until pending.size + MIN_FREE_SPACE) {
+                fail(app, "存储空间不足，无法下载 ${formatBytes(pending.size)} 的更新包", pending.version, pending.sha256)
+                return
+            }
+        }
+        val target = File(dir, pending.name)
+        if (target.exists()) runCatching { target.delete() }
+        removeDownloadTask(app, pending.downloadId)
+        val request = runCatching {
+            DownloadManager.Request(Uri.parse(pending.url))
+                .setTitle("伴星 v${pending.version}")
+                .setDescription("正在下载更新安装包")
+                .setMimeType("application/vnd.android.package-archive")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, pending.name)
+                .setAllowedOverMetered(true)
+                .setAllowedOverRoaming(false)
+        }.getOrElse {
+            fail(app, "外部存储不可用，无法下载更新包", pending.version, pending.sha256)
+            return
+        }
+        val id = runCatching { manager.enqueue(request) }.getOrElse { error ->
+            fail(app, "无法开始下载：${error.message ?: error.javaClass.simpleName}", pending.version, pending.sha256)
+            return
+        }
+        val updated = selected.copy(
+            downloadId = id,
+            apkPath = target.absolutePath,
+            ready = false,
+            lastSpeedBytesPerSec = 0L,
+        )
+        if (!writeRecord(app, updated)) {
+            removeDownloadTask(app, id)
+            fail(app, "无法保存更新记录，请重试", pending.version, pending.sha256)
+            return
+        }
+        _state.value = ApkUpdateState(
+            phase = ApkUpdatePhase.DOWNLOADING,
+            version = updated.version,
+            message = "正在下载更新包…",
+            bytesDownloaded = 0L,
+            totalBytes = updated.size,
+            downloadId = id,
+            apkPath = updated.apkPath,
+            expectedSha256 = updated.sha256,
+            packageSize = updated.size,
+            sourceLabel = updated.sourceLabel,
+            speedBytesPerSec = 0L,
+        )
+        pollProgress(app, updated)
     }
 
     private fun pollProgress(app: Context, pending: PendingApkUpdate) {
         progressJob?.cancel()
         val id = pending.downloadId
+        val sourceLabel = pending.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label }
         progressJob = scope.launch(Dispatchers.IO) {
+            var firstSample = true
+            var lastBytes = 0L
+            var lastSampleNanos = 0L
+            var lastSpeed = pending.lastSpeedBytesPerSec
+            var lastPersistNanos = 0L
             while (isActive) {
                 val snapshot = query(app, id)
                 if (snapshot == null) {
@@ -549,14 +637,36 @@ object CompanionApkUpdater {
                     handleFailure(app, pending, snapshot.reason)
                     break
                 }
+                val now = System.nanoTime()
+                val bytes = snapshot.bytes.coerceAtLeast(0L)
+                if (firstSample) {
+                    firstSample = false
+                    lastBytes = bytes
+                    lastSampleNanos = now
+                } else {
+                    val elapsedSeconds = (now - lastSampleNanos) / 1_000_000_000.0
+                    if (elapsedSeconds >= 0.2) {
+                        if (bytes >= lastBytes) {
+                            lastSpeed = ((bytes - lastBytes) / elapsedSeconds).toLong().coerceAtLeast(0L)
+                        }
+                        lastBytes = bytes
+                        lastSampleNanos = now
+                    }
+                }
                 _state.update {
                     if (it.downloadId == id) it.copy(
                         phase = ApkUpdatePhase.DOWNLOADING,
                         message = if (snapshot.status == DownloadManager.STATUS_PAUSED &&
                             snapshot.reason == DownloadManager.PAUSED_QUEUED_FOR_WIFI) "等待 Wi-Fi 继续下载…" else "正在下载更新包…",
-                        bytesDownloaded = snapshot.bytes.coerceAtLeast(0L),
+                        bytesDownloaded = bytes,
                         totalBytes = if (snapshot.total > 0L) snapshot.total else pending.size,
+                        sourceLabel = sourceLabel.ifBlank { it.sourceLabel },
+                        speedBytesPerSec = lastSpeed,
                     ) else it
+                }
+                if (lastSpeed > 0L && now - lastPersistNanos >= 1_000_000_000L) {
+                    prefs(app).edit().putLong(KEY_LAST_SPEED, lastSpeed).apply()
+                    lastPersistNanos = now
                 }
                 delay(500)
             }
@@ -570,7 +680,7 @@ object CompanionApkUpdater {
             if (file != null && file.isFile) {
                 verifyDownloaded(app, pending, allowAutoInstall)
             } else {
-                fail(app, "下载记录已失效，请重试下载", pending.version, pending.sha256)
+                flow(app).handleDownloadOrVerifyFailure("下载记录已失效，请重试下载", pending.version, pending.sha256)
             }
             return
         }
@@ -589,6 +699,8 @@ object CompanionApkUpdater {
                     apkPath = pending.apkPath,
                     expectedSha256 = pending.sha256,
                     packageSize = pending.size,
+                    sourceLabel = pending.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                    speedBytesPerSec = pending.lastSpeedBytesPerSec,
                 )
                 pollProgress(app, pending)
             }
@@ -609,15 +721,16 @@ object CompanionApkUpdater {
                 apkPath = pending.apkPath,
                 expectedSha256 = pending.sha256,
                 packageSize = pending.size,
+                sourceLabel = pending.sourceLabel,
             )
             val file = resolveDownloadedFile(app, pending)
             if (file == null || !file.isFile || file.length() <= 0L) {
-                fail(app, "未找到已下载的安装包，请重试下载", pending.version, pending.sha256)
+                flow(app).handleDownloadOrVerifyFailure("未找到已下载的安装包，请重试下载", pending.version, pending.sha256)
                 return
             }
             val problem = verifyFile(app, pending, file)
             if (problem != null) {
-                fail(app, problem, pending.version, pending.sha256, deleteFile = file)
+                flow(app).handleDownloadOrVerifyFailure(problem, pending.version, pending.sha256)
                 return
             }
             val ready = markVerified(app, pending, file)
@@ -628,15 +741,17 @@ object CompanionApkUpdater {
         }
     }
 
-    private fun verifyFile(app: Context, pending: PendingApkUpdate, file: File): String? {
+    private fun verifyFile(app: Context, pending: PendingApkUpdate, file: File): String? = try {
         val length = file.length()
         if (pending.size > 0L && length != pending.size) {
-            return "安装包大小与 Release 记录不一致（$length ≠ ${pending.size} 字节），请重试下载"
+            "安装包大小与 Release 记录不一致（$length ≠ ${pending.size} 字节），请重试下载"
+        } else if (pending.sha256.isNotBlank() && !sha256File(file).equals(pending.sha256, ignoreCase = true)) {
+            "安装包 SHA-256 校验失败，请重试下载"
+        } else {
+            verifyApk(app, file)
         }
-        if (pending.sha256.isNotBlank() && !sha256File(file).equals(pending.sha256, ignoreCase = true)) {
-            return "安装包 SHA-256 校验失败，请重试下载"
-        }
-        return verifyApk(app, file)
+    } catch (t: Throwable) {
+        "校验安装包失败：${t.message ?: t.javaClass.simpleName}，请重试下载"
     }
 
     private fun markVerified(app: Context, pending: PendingApkUpdate, file: File): PendingApkUpdate {
@@ -672,6 +787,7 @@ object CompanionApkUpdater {
             apkPath = file.absolutePath,
             expectedSha256 = record.sha256,
             packageSize = file.length(),
+            sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
         )
     }
 
@@ -686,6 +802,7 @@ object CompanionApkUpdater {
             apkPath = file.absolutePath,
             expectedSha256 = record.sha256,
             packageSize = file.length(),
+            sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
         )
         Handler(Looper.getMainLooper()).post {
             val opened = runCatching {
@@ -709,7 +826,12 @@ object CompanionApkUpdater {
     }
 
     private fun handleFailure(app: Context, pending: PendingApkUpdate, reason: Int) {
-        fail(app, downloadFailureMessage(reason), pending.version, pending.sha256)
+        flow(app).handleDownloadOrVerifyFailure(
+            downloadFailureMessage(reason),
+            pending.version,
+            pending.sha256,
+            allowMirrorRetry = reason != DownloadManager.ERROR_INSUFFICIENT_SPACE,
+        )
     }
 
     private fun fail(app: Context, message: String, version: String, sha256: String, deleteFile: File? = null) {
@@ -738,6 +860,11 @@ object CompanionApkUpdater {
             record.apkPath.takeIf { it.isNotBlank() }?.let { path -> runCatching { File(path).delete() } }
         }
         clearRecord(app)
+    }
+
+    private fun discardDownload(app: Context, record: PendingApkUpdate) {
+        removeDownloadTask(app, record.downloadId)
+        record.apkPath.takeIf { it.isNotBlank() }?.let { path -> runCatching { File(path).delete() } }
     }
 
     private fun removeDownloadTask(app: Context, id: Long) {
@@ -879,7 +1006,12 @@ object CompanionApkUpdater {
         else String.format(java.util.Locale.US, "%.1f MB", mib)
     }
 
+    fun formatSpeed(bytesPerSec: Long): String =
+        UpdateDownloadBackgroundPolicy.formatSpeed(bytesPerSec)
+
     private fun prefs(app: Context) = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun settingsPrefs(app: Context) = app.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
 
     private fun readRecord(app: Context): PendingApkUpdate? {
         val p = prefs(app)
@@ -896,6 +1028,13 @@ object CompanionApkUpdater {
             verifiedSize = p.getLong(KEY_VERIFIED_SIZE, 0L),
             verifiedMtime = p.getLong(KEY_VERIFIED_MTIME, 0L),
             verifiedSha = p.getString(KEY_VERIFIED_SHA, "").orEmpty(),
+            selectedUrl = p.getString(KEY_SELECTED_URL, "").orEmpty(),
+            sourceKind = p.getString(KEY_SOURCE_KIND, UpdateDownloadSourceKind.DIRECT.id)
+                ?: UpdateDownloadSourceKind.DIRECT.id,
+            sourceLabel = p.getString(KEY_SOURCE_LABEL, "").orEmpty(),
+            mirrorRetryDone = p.getBoolean(KEY_MIRROR_RETRY_DONE, false),
+            lastSpeedBytesPerSec = p.getLong(KEY_LAST_SPEED, 0L),
+            attemptId = p.getString(KEY_ATTEMPT_ID, "").orEmpty(),
         )
     }
 
@@ -912,11 +1051,20 @@ object CompanionApkUpdater {
             .putLong(KEY_VERIFIED_SIZE, record.verifiedSize)
             .putLong(KEY_VERIFIED_MTIME, record.verifiedMtime)
             .putString(KEY_VERIFIED_SHA, record.verifiedSha)
+            .putString(KEY_SELECTED_URL, record.selectedUrl)
+            .putString(KEY_SOURCE_KIND, record.sourceKind)
+            .putString(KEY_SOURCE_LABEL, record.sourceLabel)
+            .putBoolean(KEY_MIRROR_RETRY_DONE, record.mirrorRetryDone)
+            .putLong(KEY_LAST_SPEED, record.lastSpeedBytesPerSec)
+            .putString(KEY_ATTEMPT_ID, record.attemptId)
             .commit()
         if (!committed) return false
         val saved = readRecord(app) ?: return false
         return saved.version == record.version && saved.url == record.url && saved.name == record.name &&
-            saved.size == record.size && saved.sha256 == record.sha256
+            saved.size == record.size && saved.sha256 == record.sha256 &&
+            saved.selectedUrl == record.selectedUrl && saved.sourceKind == record.sourceKind &&
+            saved.sourceLabel == record.sourceLabel && saved.mirrorRetryDone == record.mirrorRetryDone &&
+            saved.attemptId == record.attemptId
     }
 
     private fun clearRecord(app: Context) {

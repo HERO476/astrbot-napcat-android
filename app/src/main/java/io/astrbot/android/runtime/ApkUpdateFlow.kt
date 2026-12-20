@@ -1,5 +1,8 @@
 package io.astrbot.android.runtime
 
+import io.astrbot.android.core.UpdateDownloadAccelerationPolicy
+import io.astrbot.android.core.UpdateDownloadSourceKind
+
 internal data class PendingApkUpdate(
     val version: String,
     val url: String,
@@ -12,6 +15,12 @@ internal data class PendingApkUpdate(
     val verifiedSize: Long = 0L,
     val verifiedMtime: Long = 0L,
     val verifiedSha: String = "",
+    val selectedUrl: String = "",
+    val sourceKind: String = UpdateDownloadSourceKind.DIRECT.id,
+    val sourceLabel: String = "",
+    val mirrorRetryDone: Boolean = false,
+    val lastSpeedBytesPerSec: Long = 0L,
+    val attemptId: String = "",
 )
 
 /**
@@ -37,6 +46,8 @@ internal class ApkUpdateFlow(
     private val fail: (String, String, String) -> Unit,
     private val nextPromptNonce: () -> Long,
     private val lock: Any = Any(),
+    private val discard: (PendingApkUpdate) -> Unit = {},
+    private val clearRecord: () -> Unit = {},
 ) {
     companion object {
         const val PERMISSION_MESSAGE = "需要允许「伴星」安装未知应用，授权后将开始下载"
@@ -61,11 +72,13 @@ internal class ApkUpdateFlow(
                 permissionGranted = false,
                 permissionPromptNonce = nonce,
                 permissionHint = "",
+                sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
             ),
         )
     }
 
     private fun publishDispatched(record: PendingApkUpdate, phase: ApkUpdatePhase, message: String) {
+        val label = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label }
         publish(
             ApkUpdateState(
                 phase = phase,
@@ -80,6 +93,7 @@ internal class ApkUpdateFlow(
                 permissionGranted = true,
                 permissionPromptNonce = currentState().permissionPromptNonce,
                 permissionHint = "",
+                sourceLabel = label,
             ),
         )
     }
@@ -150,6 +164,7 @@ internal class ApkUpdateFlow(
                         permissionGranted = false,
                         permissionPromptNonce = current.permissionPromptNonce,
                         permissionHint = current.permissionHint,
+                        sourceLabel = (record?.sourceLabel ?: current.sourceLabel).ifBlank { UpdateDownloadSourceKind.DIRECT.label },
                     ),
                 )
             }
@@ -202,6 +217,7 @@ internal class ApkUpdateFlow(
                         expectedSha256 = record.sha256,
                         permissionGranted = canInstall(),
                         permissionPromptNonce = current.permissionPromptNonce,
+                        sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
                     ),
                 )
             } else {
@@ -239,5 +255,67 @@ internal class ApkUpdateFlow(
                 permissionHint = PERMISSION_MANUAL_PATH,
             ),
         )
+    }
+
+    /** User-initiated cancel: remove task/file, clear persisted record and reset transient state. */
+    fun cancel() = synchronized(lock) {
+        val record = readRecord()
+        val current = currentState()
+        if (record != null) discard(record)
+        clearRecord()
+        publish(
+            ApkUpdateState(
+                phase = ApkUpdatePhase.FAILED,
+                version = current.version.ifBlank { record?.version.orEmpty() },
+                message = "已取消下载，可点击「重试下载」重新开始",
+                error = "已取消下载",
+                expectedSha256 = record?.sha256 ?: current.expectedSha256,
+            ),
+        )
+    }
+
+    /**
+     * Handles a DownloadManager failure or post-download verification failure. A mirror source may
+     * fall back to the original GitHub direct URL exactly once; direct failures stay failed.
+     * Returns true when a direct retry was started (or persistence failed and was reported via fail).
+     */
+    fun handleDownloadOrVerifyFailure(
+        message: String,
+        version: String,
+        sha256: String,
+        allowMirrorRetry: Boolean = true,
+    ): Boolean = synchronized(lock) {
+        val record = readRecord()
+        val canRetry = allowMirrorRetry && record != null &&
+            UpdateDownloadAccelerationPolicy.canRetryDirect(
+                sourceKind = record.sourceKind,
+                mirrorRetryDone = record.mirrorRetryDone,
+                directUrl = record.url,
+            )
+        if (record != null && canRetry) {
+            discard(record)
+            val retry = record.copy(
+                selectedUrl = record.url,
+                sourceKind = UpdateDownloadSourceKind.DIRECT.id,
+                sourceLabel = UpdateDownloadSourceKind.DIRECT.label,
+                mirrorRetryDone = true,
+                downloadId = -1L,
+                apkPath = "",
+                ready = false,
+                verifiedSize = 0L,
+                verifiedMtime = 0L,
+                verifiedSha = "",
+                lastSpeedBytesPerSec = 0L,
+            )
+            if (!writeRecord(retry)) {
+                fail("无法保存更新记录，请重试", version.ifBlank { record.version }, sha256.ifBlank { record.sha256 })
+                return true
+            }
+            publishDispatched(retry, ApkUpdatePhase.DOWNLOADING, "镜像源下载或校验失败，正在改用 GitHub 直连重试…")
+            enqueue(retry)
+            return true
+        }
+        fail(message, version.ifBlank { record?.version.orEmpty() }, sha256.ifBlank { record?.sha256.orEmpty() })
+        false
     }
 }

@@ -352,7 +352,6 @@ data class CompanionUpdateResult(
 )
 
 class CompanionUpdateRepository(private val context: Context) {
-    val secrets = CompanionSecretStore(context)
     private val clientDelegate = lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -364,15 +363,6 @@ class CompanionUpdateRepository(private val context: Context) {
     private val releasePage = "https://github.com/HERO476/astrbot-napcat-android/releases"
     private val releasesUrl = "https://api.github.com/repos/HERO476/astrbot-napcat-android/releases?per_page=100"
 
-    /** Optional token: public repositories work anonymously; a token raises limits / reads private Releases. */
-    fun token(): String? = secrets.get("github_token")
-    fun tokenConfigured(): Boolean = token() != null
-    fun saveToken(token: String): Result<Unit> = runCatching {
-        val value = token.trim()
-        check(value.isNotBlank()) { "Token 不能为空" }
-        secrets.put("github_token", value)
-    }
-    fun clearToken() = secrets.remove("github_token")
     fun releasePageUrl(): String = releasePage
     /** Optional cleanup for callers that do not keep a process-lifetime repository instance. */
     fun close() {
@@ -390,21 +380,8 @@ class CompanionUpdateRepository(private val context: Context) {
             userAgent = "Companion/${BuildConfig.VERSION_NAME}",
         )
         try {
-            val token = token()?.trim()?.takeIf { it.isNotBlank() }
-            val first = fetcher.fetch(token)
-            if (token != null && first.httpCode == 401) {
-                // A stale token must not block public update checks; fall back to anonymous once.
-                val anonymous = fetcher.fetch(null)
-                anonymous.copy(
-                    message = if (anonymous.state == "error") {
-                        "GitHub Token 无效（HTTP 401），已尝试匿名检查但仍失败：${anonymous.message}"
-                    } else {
-                        "GitHub Token 无效（HTTP 401），已改为匿名检查：${anonymous.message}"
-                    },
-                )
-            } else {
-                first
-            }
+            // Public release checks are always anonymous; no credential header is sent.
+            fetcher.fetch()
         } catch (cancellation: kotlinx.coroutines.CancellationException) {
             throw cancellation
         } catch (timeout: java.net.SocketTimeoutException) {

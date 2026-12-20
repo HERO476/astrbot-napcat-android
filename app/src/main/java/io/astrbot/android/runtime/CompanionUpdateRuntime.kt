@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import io.astrbot.android.BuildConfig
+import io.astrbot.android.CompanionSecretStore
 import io.astrbot.android.CompanionUpdateRepository
 import io.astrbot.android.CompanionUpdateResult
 import io.astrbot.android.core.CompanionUpdateNormalizer
+import io.astrbot.android.core.LegacyUpdateTokenMigration
 import io.astrbot.android.core.UpdateCheckRunner
 import io.astrbot.android.core.UpdateCheckSchedule
 import kotlinx.coroutines.CancellationException
@@ -52,6 +54,7 @@ object CompanionUpdateRuntime {
     private const val KEY_SHA256 = "result_expected_sha256"
     private const val KEY_HTTP_CODE = "result_http_code"
     private const val KEY_RATE_LIMITED = "result_rate_limited"
+    private const val KEY_TOKEN_MIGRATION_DONE = "legacy_github_token_cleared"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
@@ -65,6 +68,8 @@ object CompanionUpdateRuntime {
     /** Called from Application.onCreate; loads persisted state and starts a non-blocking due check. */
     fun initialize(context: Context) {
         val app = context.applicationContext
+        // Remove the legacy update GitHub Token once on startup; failures never affect startup.
+        runCatching { migrateLegacyUpdateToken(app) }
         synchronized(lock) {
             if (appContext == null) {
                 appContext = app
@@ -73,6 +78,15 @@ object CompanionUpdateRuntime {
         }
         if (!started.compareAndSet(false, true)) return
         scope.launch { runCatching { checkIfDue(app, auto = true) } }
+    }
+
+    private fun migrateLegacyUpdateToken(app: Context) {
+        val p = prefs(app)
+        LegacyUpdateTokenMigration.runOnce(
+            isDone = { p.getBoolean(KEY_TOKEN_MIGRATION_DONE, false) },
+            markDone = { p.edit().putBoolean(KEY_TOKEN_MIGRATION_DONE, true).apply() },
+            remove = { CompanionSecretStore(app).remove("github_token") },
+        )
     }
 
     fun setAutoCheckEnabled(context: Context, enabled: Boolean) {
