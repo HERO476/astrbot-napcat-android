@@ -84,7 +84,7 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
             var displayReady = false
             var tick = 0
             while (isActive && process === owned && owned.process.isAlive) {
-                // Probe Xvfb live instead of trusting stale X20-lock/socket files.
+                // Startup keeps 1s polling for the 45s deadline; once ready, relax to 4s and probe xdpyinfo every 5 new cycles (~20s).
                 if (!displayReady || tick % 5 == 0) {
                     displayReady = runCatching {
                         runtime.execute("/usr/bin/env", "DISPLAY=:20", "XAUTHORITY=${DesktopRepository.GUEST}/Xauthority",
@@ -105,7 +105,7 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
                 if (process === owned) DesktopStore.state.update { it.copy(webUiReady = ready, vncReady = vncReady,
                     error = if (ready) null else if (System.nanoTime() > deadline) AppText.get(R.string.desktop_unavailable) else null) }
                 tick++
-                delay(1000)
+                delay(if (ready) 4000 else 1000)
             }
             lifecycle.withLock {
                 if (process === owned) {
@@ -166,7 +166,7 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
         }.also { ready -> checkLocalized(ready == true && owned.process.isAlive) { AppText.get(R.string.qq_window_timeout) } }
         DesktopStore.state.update { it.copy(qqRunning = true, error = null) }
         qqMonitor = scope.launch(Dispatchers.IO) {
-            while (isActive && qq === owned && owned.process.isAlive) delay(1500)
+            while (isActive && qq === owned && owned.process.isAlive) delay(3000)
             lifecycle.withLock {
                 if (qq === owned) {
                     qq = null; qqMonitor = null; qqProfileFingerprint = null
@@ -252,7 +252,7 @@ class DesktopEngine(private val context: Context, private val scope: CoroutineSc
         if (ready != true) { stopLanLocked(); throw io.astrbot.android.LocalizedStateException(AppText.get(R.string.qq_lan_unavailable)) }
         DesktopStore.state.update { it.copy(lanReady = true) }
         lanMonitor = scope.launch(Dispatchers.IO) {
-            while (isActive && lan === owned && owned.process.isAlive) delay(1500)
+            while (isActive && lan === owned && owned.process.isAlive) delay(3000)
             lifecycle.withLock {
                 if (lan === owned) {
                     lan = null; lanMonitor = null

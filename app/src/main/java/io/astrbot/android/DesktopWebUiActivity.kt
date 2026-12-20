@@ -24,6 +24,7 @@ import io.astrbot.android.core.SecretRedactor
 import io.astrbot.android.core.decideQrPanel
 import io.astrbot.android.core.isQrCodeExpired
 import io.astrbot.android.core.qrPageRelevantError
+import io.astrbot.android.core.shouldLoadQrPageDesktopWebView
 import io.astrbot.android.runtime.DesktopRepository
 import io.astrbot.android.runtime.DesktopStore
 import io.astrbot.android.runtime.LogCategory
@@ -40,7 +41,9 @@ import kotlinx.coroutines.*
  * connection; a blank/black page therefore shows explicit status, retry and logs.
  */
 class DesktopWebUiActivity : LocalizedActivity() {
-    private lateinit var webView: WebView
+    private var webView: WebView? = null
+    private lateinit var webContainer: FrameLayout
+    private var pendingBrowserState: Bundle? = null
     private lateinit var scale: BrowserScale
     private lateinit var progress: ProgressBar
     private lateinit var recovery: LinearLayout
@@ -63,6 +66,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private var qrImageStamp: Long = -1L
     private var preferDesktopView = false
     private var qrEligibleNow = false
+    private var qrPanelShown = false
     private val napCatRepo by lazy { NapCatRepository(this) }
     private val exportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -139,7 +143,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
                 menu.add(0, 6, 5, "导出诊断日志")
                 setOnMenuItemClickListener {
                     when (it.itemId) {
-                        1 -> scale.choose(webView)
+                        1 -> webView?.let { scale.choose(it) }
                         2 -> openExternal(DesktopRepository.WEB_UI_URL)
                         3 -> refreshQrOrReconnect()
                         4 -> {
@@ -160,86 +164,8 @@ class DesktopWebUiActivity : LocalizedActivity() {
         layout.addView(toolbar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(60)))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { visibility = View.GONE }
         layout.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)))
-        val content = FrameLayout(this)
-        webView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.allowFileAccess = false
-            settings.allowContentAccess = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            isVerticalScrollBarEnabled = false; isHorizontalScrollBarEnabled = false
-            webMessagesSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
-            if (webMessagesSupported) {
-                WebViewCompat.addWebMessageListener(this, "CompanionNoVnc", setOf(endpoint.origin)) { _, message, sourceOrigin, isMainFrame, _ ->
-                    if (isMainFrame && endpoint.acceptsNavigation(sourceOrigin.toString())) {
-                        val data = message.data
-                        if (data != null && data.length <= 512) {
-                            val json = runCatching { org.json.JSONObject(data) }.getOrNull()
-                            if (json != null) {
-                                val state = json.optString("state")
-                                val detail = json.optString("detail")
-                                runOnUiThread {
-                                    val current = this@DesktopWebUiActivity.webView.url.orEmpty()
-                                    if (endpoint.acceptsNavigation(current)) handleNoVncState(state, detail)
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                addJavascriptInterface(object {
-                    @JavascriptInterface
-                    fun onState(state: String, detail: String, origin: String, topFrame: Boolean) {
-                        if (!topFrame || origin != endpoint.origin) return
-                        runOnUiThread {
-                            val current = this@DesktopWebUiActivity.webView.url.orEmpty()
-                            if (endpoint.acceptsNavigation(current)) handleNoVncState(state, detail)
-                        }
-                    }
-                }, "CompanionNoVnc")
-            }
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                    if (endpoint.acceptsNavigation(request.url.toString())) return false
-                    if (request.isForMainFrame && request.hasGesture()) openExternal(request.url.toString())
-                    return true
-                }
-                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                    if (url != null && !endpoint.acceptsNavigation(url)) return
-                    failure = false; failureDetail = ""; loading = true; pageLoaded = false
-                    noVncState = "loading"; noVncDetail = ""
-                    pageDeadline?.cancel(); connectDeadline?.cancel()
-                    pageDeadline = lifecycleScope.launch {
-                        delay(45000)
-                        if (!pageLoaded && !failure) showFailure("noVNC 页面加载超时")
-                    }
-                    updateRecovery()
-                }
-                override fun onPageCommitVisible(view: WebView, url: String?) { committed(view) }
-                override fun onPageFinished(view: WebView, url: String?) {
-                    committed(view)
-                    startConnectDeadline()
-                }
-                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                    if (request.isForMainFrame) showFailure("页面加载失败：${error.description}")
-                }
-                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-                    if (request.isForMainFrame) showFailure("noVNC 返回 HTTP ${response.statusCode}")
-                }
-                override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: android.net.http.SslError) {
-                    handler.cancel(); showFailure("noVNC SSL 校验失败")
-                }
-            }
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView, value: Int) {
-                    this@DesktopWebUiActivity.progress.progress = value
-                    this@DesktopWebUiActivity.progress.visibility = if (value < 100 && !failure) View.VISIBLE else View.GONE
-                }
-                override fun onPermissionRequest(request: PermissionRequest) { request.deny() }
-            }
-        }
-        scale.attach(webView)
-        content.addView(webView, FrameLayout.LayoutParams(-1, -1))
+        webContainer = FrameLayout(this)
+        val content = webContainer
         recovery = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER
             setPadding(dp(24), dp(24), dp(24), dp(24)); setBackgroundColor(background)
@@ -321,12 +247,12 @@ class DesktopWebUiActivity : LocalizedActivity() {
         content.addView(recovery, FrameLayout.LayoutParams(-1, -1))
         layout.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
-        savedInstanceState?.getBundle("browser")?.let { webView.restoreState(it) }
+        pendingBrowserState = savedInstanceState?.getBundle("browser")
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
                     qrPanel.visibility == View.VISIBLE -> { preferDesktopView = true; updateRecovery() }
-                    recovery.visibility != View.VISIBLE && webView.canGoBack() -> webView.goBack()
+                    recovery.visibility != View.VISIBLE && webView?.canGoBack() == true -> webView?.goBack()
                     else -> finish()
                 }
             }
@@ -337,9 +263,8 @@ class DesktopWebUiActivity : LocalizedActivity() {
                     DesktopStore.state.collect { state ->
                         if (!state.running) {
                             pageLoaded = false; loading = false; noVncState = "loading"; noVncDetail = ""
-                            connectDeadline?.cancel(); webView.stopLoading()
+                            connectDeadline?.cancel(); webView?.stopLoading()
                         }
-                        if (state.webUiReady && !pageLoaded && !loading && !failure) reload()
                         updateRecovery()
                     }
                 }
@@ -347,13 +272,143 @@ class DesktopWebUiActivity : LocalizedActivity() {
                 launch { NapCatStore.state.collect { updateRecovery() } }
                 launch {
                     while (isActive) {
-                        delay(500)
+                        delay(1000)
                         updateRecovery()
                     }
                 }
             }
         }
         updateRecovery()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(): WebView {
+        val view = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            isVerticalScrollBarEnabled = false; isHorizontalScrollBarEnabled = false
+            webMessagesSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+            if (webMessagesSupported) {
+                WebViewCompat.addWebMessageListener(this, "CompanionNoVnc", setOf(endpoint.origin)) { _, message, sourceOrigin, isMainFrame, _ ->
+                    if (isMainFrame && endpoint.acceptsNavigation(sourceOrigin.toString())) {
+                        val data = message.data
+                        if (data != null && data.length <= 512) {
+                            val json = runCatching { org.json.JSONObject(data) }.getOrNull()
+                            if (json != null) {
+                                val state = json.optString("state")
+                                val detail = json.optString("detail")
+                                runOnUiThread {
+                                    val current = this@DesktopWebUiActivity.webView?.url.orEmpty()
+                                    if (endpoint.acceptsNavigation(current)) handleNoVncState(state, detail)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                addJavascriptInterface(object {
+                    @JavascriptInterface
+                    fun onState(state: String, detail: String, origin: String, topFrame: Boolean) {
+                        if (!topFrame || origin != endpoint.origin) return
+                        runOnUiThread {
+                            val current = this@DesktopWebUiActivity.webView?.url.orEmpty()
+                            if (endpoint.acceptsNavigation(current)) handleNoVncState(state, detail)
+                        }
+                    }
+                }, "CompanionNoVnc")
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (endpoint.acceptsNavigation(request.url.toString())) return false
+                    if (request.isForMainFrame && request.hasGesture()) openExternal(request.url.toString())
+                    return true
+                }
+                override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                    if (url != null && !endpoint.acceptsNavigation(url)) return
+                    failure = false; failureDetail = ""; loading = true; pageLoaded = false
+                    noVncState = "loading"; noVncDetail = ""
+                    pageDeadline?.cancel(); connectDeadline?.cancel()
+                    pageDeadline = lifecycleScope.launch {
+                        delay(45000)
+                        if (!pageLoaded && !failure) showFailure("noVNC 页面加载超时")
+                    }
+                    updateRecovery()
+                }
+                override fun onPageCommitVisible(view: WebView, url: String?) { committed(view) }
+                override fun onPageFinished(view: WebView, url: String?) {
+                    committed(view)
+                    startConnectDeadline()
+                }
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (request.isForMainFrame) showFailure("页面加载失败：${error.description}")
+                }
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                    if (request.isForMainFrame) showFailure("noVNC 返回 HTTP ${response.statusCode}")
+                }
+                override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: android.net.http.SslError) {
+                    handler.cancel(); showFailure("noVNC SSL 校验失败")
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView, value: Int) {
+                    this@DesktopWebUiActivity.progress.progress = value
+                    this@DesktopWebUiActivity.progress.visibility = if (value < 100 && !failure) View.VISIBLE else View.GONE
+                }
+                override fun onPermissionRequest(request: PermissionRequest) { request.deny() }
+            }
+        }
+        scale.attach(view)
+        view.visibility = View.VISIBLE
+        webContainer.addView(view, 0, FrameLayout.LayoutParams(-1, -1))
+        return view
+    }
+
+    private fun ensureWebView(): WebView {
+        webView?.let { return it }
+        val created = createWebView()
+        webView = created
+        pendingBrowserState?.let { state ->
+            pendingBrowserState = null
+            runCatching { created.restoreState(state) }
+        }
+        return created
+    }
+
+    private fun releaseWebView() {
+        val view = webView ?: return
+        webView = null
+        pageDeadline?.cancel(); connectDeadline?.cancel()
+        runCatching { view.stopLoading(); view.onPause()
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.destroy()
+        }
+        pageLoaded = false; loading = false; noVncState = "loading"; noVncDetail = ""
+        failure = false; failureDetail = ""
+        progress.visibility = View.GONE
+    }
+
+    private fun desktopViewNeeded(): Boolean {
+        val napcat = NapCatStore.state.value
+        return shouldLoadQrPageDesktopWebView(
+            preferDesktop = preferDesktopView,
+            napcatRunning = napcat.running,
+            onlineUin = napcat.onlineUin,
+            lifecycleStarted = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED),
+        )
+    }
+
+    private fun syncWebView() {
+        // Background state changes must never create/resume a WebView; STARTED-gated collectors
+        // usually prevent this call, and this guard covers direct callbacks as well.
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        if (!desktopViewNeeded()) { releaseWebView(); return }
+        val state = DesktopStore.state.value
+        if (!state.running || !state.webUiReady) return
+        ensureWebView()
+        if (!pageLoaded && !loading && !failure) reload()
     }
 
     private fun committed(view: WebView) {
@@ -449,7 +504,11 @@ class DesktopWebUiActivity : LocalizedActivity() {
                                     }
                                 }
                             } catch (_) { hasFrame = false; }
-                            if (hasFrame) { report('connected', ''); return; }
+                            if (hasFrame) {
+                                report('connected', '');
+                                if (window.__companionNoVncTimer) { clearInterval(window.__companionNoVncTimer); window.__companionNoVncTimer = null; }
+                                return;
+                            }
                             report('empty', '画面尚未渲染，请稍候或点击重试');
                             return;
                         }
@@ -459,7 +518,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
                         report('error', String(e));
                     }
                 };
-                window.__companionNoVncTimer = setInterval(tick, 400);
+                window.__companionNoVncTimer = setInterval(tick, 1000);
                 tick();
             })();
         """.trimIndent(), null)
@@ -486,9 +545,10 @@ class DesktopWebUiActivity : LocalizedActivity() {
         failure = false; failureDetail = ""; pageLoaded = false; loading = false
         noVncState = "loading"; noVncDetail = ""
         val state = DesktopStore.state.value
-        if (state.running && state.webUiReady) {
+        val view = webView ?: if (desktopViewNeeded()) ensureWebView() else null
+        if (state.running && state.webUiReady && view != null) {
             loading = true
-            webView.loadUrl(DesktopRepository.WEB_UI_URL)
+            view.loadUrl(DesktopRepository.WEB_UI_URL)
         }
         updateRecovery()
     }
@@ -581,6 +641,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
         val visibility = decideQrPanel(napcat.onlineUin, qrAvailable, napcat.running, napcat.starting, preferDesktopView)
         qrEligibleNow = visibility.eligible
         val show = visibility.showQr
+        qrPanelShown = show
         val headlessWaiting = napcat.running && !visibility.loggedIn
         qrPanel.visibility = if (show) View.VISIBLE else View.GONE
         qrToggleButton.visibility = if (visibility.showToggle) View.VISIBLE else View.GONE
@@ -648,6 +709,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
             failure || noVncState != "connected" || !napcat.running || napcat.starting || relevantError != null ||
             headlessWaiting || (manager.executing && !napcat.running))
         recovery.visibility = if (shouldShow) View.VISIBLE else View.GONE
+        syncWebView()
         val elapsed = if (napcat.starting && napcat.startStartedAtMillis > 0L)
             ((System.currentTimeMillis() - napcat.startStartedAtMillis) / 1000L).coerceAtLeast(0L)
         else if (manager.executing && manager.operationStartedAtMillis > 0L)
@@ -775,15 +837,17 @@ class DesktopWebUiActivity : LocalizedActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBundle("browser", Bundle().also { webView.saveState(it) })
+        webView?.let { view -> outState.putBundle("browser", Bundle().also { view.saveState(it) }) }
         super.onSaveInstanceState(outState)
     }
 
-    override fun onPause() { CookieManager.getInstance().flush(); webView.onPause(); super.onPause() }
-    override fun onResume() { super.onResume(); webView.onResume() }
+    override fun onStart() { super.onStart(); webView?.resumeTimers() }
+    override fun onStop() { webView?.pauseTimers(); webView?.onPause(); super.onStop() }
+    override fun onPause() { CookieManager.getInstance().flush(); webView?.onPause(); super.onPause() }
+    override fun onResume() { super.onResume(); webView?.onResume() }
     override fun onDestroy() {
-        pageDeadline?.cancel(); connectDeadline?.cancel(); webView.stopLoading()
-        (webView.parent as? ViewGroup)?.removeView(webView); webView.destroy()
+        pageDeadline?.cancel(); connectDeadline?.cancel()
+        releaseWebView()
         super.onDestroy()
     }
 }

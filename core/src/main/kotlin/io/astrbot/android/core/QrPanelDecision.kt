@@ -33,6 +33,21 @@ fun decideQrPanel(
  * Full-screen error overlay on the QR page is only for non-running NapCat/startup failures.
  * Once NapCat is running and logged in, unrelated stale manager errors must not cover noVNC.
  */
+/**
+ * noVNC WebView may only be created/loaded when the page is STARTED and either the user explicitly
+ * chose desktop or NapCat is already running and logged in. starting/failed/stopped must never
+ * create a background WebView behind the QR panel/recovery overlay.
+ */
+fun shouldLoadQrPageDesktopWebView(
+    preferDesktop: Boolean,
+    napcatRunning: Boolean,
+    onlineUin: String?,
+    lifecycleStarted: Boolean,
+): Boolean {
+    if (!lifecycleStarted) return false
+    return preferDesktop || (napcatRunning && !onlineUin.isNullOrBlank())
+}
+
 fun qrPageRelevantError(
     napcatError: String?,
     managerError: String?,

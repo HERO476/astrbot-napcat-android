@@ -458,7 +458,7 @@ private fun HomeScreen(
     val personaCard: @Composable () -> Unit = {
         ManagerSection("人格") {
             StatusLine("默认人格", personaDefault, true)
-            StatusLine("预置人格", "${persona.presets.size.ifZero(8)} 个 · 自定义 ${persona.custom.size} 个", persona.dbReady)
+            StatusLine("预置人格", "${persona.presets.size.ifZero(22)} 个 · 自定义 ${persona.custom.size} 个", persona.dbReady)
             if (!persona.dbReady) Text("人格数据库尚未初始化：完成一键准备并启动一次 AstrBot 后可编辑", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             ManagerActionButton("管理人格", { onNavigate(CompanionScreen.PERSONA) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)

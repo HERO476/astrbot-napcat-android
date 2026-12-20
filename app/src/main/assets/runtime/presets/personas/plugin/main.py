@@ -7,7 +7,7 @@ from astrbot.api.event import filter
 from astrbot.api.star import Context, Star
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-PLUGIN_VERSION = 1
+PLUGIN_VERSION = 2
 """预置批次版本。新增人格时 +1，并在 handled 之外单独补插，避免覆盖用户改动。"""
 
 STATE_FILENAME = "persona_preset_state.json"
@@ -17,7 +17,7 @@ DEFAULT_PERSONA_ID = "可爱"
 
 
 class PresetPersonas(Star):
-    """首次启动预置 8 个中文人格，默认使用「可爱」。
+    """首次启动预置 22 个中文人格，默认使用「可爱」。
 
     只补齐数据库中缺失的人格，不更新已存在的人格；已处理过的人格名记录在
     状态文件里，用户删除后不会被重新加回。

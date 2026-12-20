@@ -61,7 +61,11 @@ class DiagnosticsRepository(private val context: Context) {
         try {
             requireLocalized(cache.usableSpace >= MAX_ARCHIVE + RESERVE) { AppText.get(R.string.ui_insufficient_diagnostic_cache_space) }
             progress(AppText.get(R.string.ui_collecting_system_version_and_runtime_information))
-            val report = report(snapshot)
+            currentCoroutineContext().ensureActive()
+            val memory = try { ResourceMonitor(context).sampleDiagnostics() }
+            catch (failure: CancellationException) { throw failure }
+            catch (failure: Exception) { MemoryDiagnosticsSnapshot.failed("${failure.javaClass.simpleName}: ${failure.message.orEmpty().take(120)}") }
+            val report = report(snapshot, memory)
             val entries = mutableListOf<Pair<String, File>>()
             val logs = JSONArray()
             for (category in LogCategory.entries) {
@@ -121,7 +125,7 @@ class DiagnosticsRepository(private val context: Context) {
         } finally { DurableFiles.delete(cache) }
     }
 
-    private fun report(snapshot: ManagerState): JSONObject {
+    private fun report(snapshot: ManagerState, memory: MemoryDiagnosticsSnapshot): JSONObject {
         fun safe(text: String, limit: Int = 2048) = SecretRedactor.redact(text).take(limit)
         val runtimeRoot = File(context.filesDir, "runtime-data/ubuntu")
         val inspection = if (File(runtimeRoot, ".astrbot-bootstrap.json").isFile)
@@ -203,11 +207,39 @@ class DiagnosticsRepository(private val context: Context) {
             exitStatus = "collected"
         }
         val terminal = TerminalStore.state.value
+        val memoryJson = JSONObject()
+            .put("sampledAtMillis", memory.sampledAtMillis)
+            .put("scope", memory.scope)
+            .put("complete", memory.complete)
+            .put("measured", memory.measured)
+            .put("observed", memory.observed)
+            .put("sameUidTotalPssKiB", memory.sameUidTotalPssKiB ?: JSONObject.NULL)
+            .put("truncated", memory.truncated)
+            .put("guestRoles", JSONObject().also { roles -> memory.guestRoles.forEach { (role, count) -> roles.put(role, count) } })
+            .put("processes", JSONArray().also { processes ->
+                memory.processes.forEach { process ->
+                    processes.put(JSONObject().put("pid", process.pid).put("role", process.role)
+                        .put("name", safe(process.name, 64))
+                        .put("pssKiB", process.pssKiB ?: JSONObject.NULL)
+                        .put("rssKiB", process.rssKiB ?: JSONObject.NULL)
+                        .put("hwmKiB", process.hwmKiB ?: JSONObject.NULL))
+                }
+            })
+            .put("ownProcess", memory.ownProcess?.let { own ->
+                JSONObject().put("totalPssKiB", own.totalPssKiB ?: JSONObject.NULL)
+                    .put("dalvikPssKiB", own.dalvikPssKiB ?: JSONObject.NULL)
+                    .put("nativePssKiB", own.nativePssKiB ?: JSONObject.NULL)
+                    .put("otherPssKiB", own.otherPssKiB ?: JSONObject.NULL)
+                    .put("graphicsPssKiB", own.graphicsPssKiB ?: JSONObject.NULL)
+            } ?: JSONObject.NULL)
+            .put("webViewRenderer", JSONObject().put("included", false).put("reason", safe(memory.webViewRendererReason, 256)))
+            .put("error", memory.error?.let { safe(it, 200) } ?: JSONObject.NULL)
         return JSONObject().put("schema", 1).put("format", "astrbot-android-diagnostics")
             .put("id", UUID.randomUUID().toString()).put("createdAt", System.currentTimeMillis())
             .put("app", JSONObject().put("package", context.packageName).put("version", BuildConfig.VERSION_NAME)
                 .put("versionCode", BuildConfig.VERSION_CODE).put("debug", BuildConfig.DEBUG).put("bundledRuntime", BuildConfig.BUNDLED_RUNTIME))
-            .put("system", system).put("versionsStatus", if (versions == null) "unavailable" else "read-from-installed-runtime")
+            .put("system", system).put("memory", memoryJson)
+            .put("versionsStatus", if (versions == null) "unavailable" else "read-from-installed-runtime")
             .put("versions", JSONObject().also { result -> versions?.forEach { (name, value) -> result.put(name, safe(value, 256)) } })
             .put("manager", manager).put("network", network).put("services", services).put("interruptedOperations", interrupted)
             .put("dashboardAssets", assets).put("environmentCheck", environmentCheck ?: JSONObject.NULL)

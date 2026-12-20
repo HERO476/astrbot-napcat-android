@@ -29,7 +29,22 @@ data class CompanionPersona(
     val inDb: Boolean,
     val preset: Boolean,
     val sortOrder: Int,
-)
+    val title: String = "",
+    val summary: String = "",
+    val category: String = "",
+    val groupId: String = "legacy",
+    val groupName: String = "经典日常",
+    val groupOrder: Int = 10,
+    val tags: List<String> = emptyList(),
+) {
+    val displayName: String get() = title.ifBlank { id }
+    val summaryOrFallback: String get() = summary.ifBlank {
+        prompt.lineSequence().firstOrNull()?.take(90).orEmpty().ifBlank { "（空提示词）" }
+    }
+}
+
+internal data class PersonaGroup(val id: String, val name: String, val order: Int)
+internal val LegacyPersonaGroup = PersonaGroup("legacy", "经典日常", 10)
 
 data class CompanionPersonaSnapshot(
     val presets: List<CompanionPersona> = emptyList(),
@@ -51,6 +66,28 @@ class CompanionPersonaRepository(private val context: Context) {
         get() = (0 until (presetJson.optJSONArray("personas")?.length() ?: 0))
             .mapNotNull { presetJson.optJSONArray("personas")?.optJSONObject(it) }
     private val presetIds: Set<String> get() = presetItems.mapNotNull { it.optString("persona_id").takeIf { id -> id.isNotBlank() } }.toSet()
+    private val presetGroups: List<PersonaGroup> by lazy {
+        val arr = presetJson.optJSONArray("ui_groups") ?: JSONArray()
+        (0 until arr.length()).mapNotNull { index ->
+            val o = arr.optJSONObject(index) ?: return@mapNotNull null
+            PersonaGroup(o.optString("id"), o.optString("name"), o.optInt("order", 100))
+        }.sortedBy { it.order }
+    }
+    private val personaGroupMap: Map<String, PersonaGroup> by lazy {
+        val result = mutableMapOf<String, PersonaGroup>()
+        val arr = presetJson.optJSONArray("ui_groups") ?: JSONArray()
+        presetGroups.forEach { group ->
+            val def = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.firstOrNull { it.optString("id") == group.id }
+            val ids = def?.optJSONArray("personas") ?: JSONArray()
+            (0 until ids.length()).forEach { index -> ids.optString(index).takeIf { it.isNotBlank() }?.let { result[it] = group } }
+        }
+        result
+    }
+
+    private fun personaTags(o: JSONObject): List<String> {
+        val arr = o.optJSONArray("tags") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { tag -> tag.isNotBlank() } }
+    }
 
     fun load(): CompanionPersonaSnapshot {
         val presetDefs = presetItems
@@ -78,14 +115,27 @@ class CompanionPersonaRepository(private val context: Context) {
         val presets = presetDefs.map { o ->
             val id = o.optString("persona_id")
             val row = rows[id]
-            row?.copy(preset = true, sortOrder = o.optInt("sort_order", row.sortOrder)) ?: CompanionPersona(
+            val group = personaGroupMap[id] ?: LegacyPersonaGroup
+            val meta = CompanionPersona(
                 id = id,
                 prompt = o.optString("system_prompt"),
                 beginDialogs = parseDialogs(o.optJSONArray("begin_dialogs")),
-                inDb = false,
+                inDb = row != null,
                 preset = true,
                 sortOrder = o.optInt("sort_order", 0),
+                title = o.optString("name").ifBlank { id },
+                summary = o.optString("summary"),
+                category = o.optString("category"),
+                groupId = group.id,
+                groupName = group.name,
+                groupOrder = group.order,
+                tags = personaTags(o),
             )
+            // Overlay file-side metadata/category; keep the user's DB prompt/dialogs untouched.
+            row?.copy(preset = true, sortOrder = o.optInt("sort_order", row.sortOrder),
+                title = meta.title, summary = meta.summary, category = meta.category,
+                groupId = meta.groupId, groupName = meta.groupName, groupOrder = meta.groupOrder, tags = meta.tags)
+                ?: meta
         }.sortedBy { it.sortOrder }
         val custom = rows.values.filter { it.id !in presetIds }.sortedBy { it.sortOrder }
         return CompanionPersonaSnapshot(

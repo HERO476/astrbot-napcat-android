@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Device-side memory measurement for AstrBot-NapCat-Android (3 runs x 3 phases, medians).
+"""Device-side memory measurement for AstrBot-NapCat-Android.
 
-Requires a connected device with the app installed. Nothing here modifies app data; it only
-reads dumpsys meminfo and /proc for the app uid. Run:
+Read-only: samples `dumpsys meminfo <package>` and `/proc/<pid>` for the app UID.
+Run:
 
-    python3 /workspace/tests/measure-memory.py --package io.astrbot.android.napcatdebug --label before
+    python3 /workspace/tests/measure-memory.py --package io.github.hero476.astrbot --label before
+
+Default package is the release id `io.github.hero476.astrbot`; pass
+`--package io.astrbot.android.napcatdebug` for debug builds.
 
 Phases:
-  cold_home      app process started, home screen visible
+  cold_home      force-stop + MainActivity home. NOTE: MainActivity.onStart reconciles desired_*
+                 services, so cold_home is marked `contaminated` if 6185/3001/6081 is already listening.
   astrbot_ready  AstrBot dashboard port (6185) listening for 10s
   napcat_ready   NapCat OneBot port (3001) and noVNC (6081) listening for 10s
-
-Output: JSON on stdout and optionally --out FILE.
+Optional with `--include-ui-phases`:
+  qr_panel       opens DesktopWebUiActivity (QR panel, no noVNC WebView expected)
+  desktop_view   requires `--desktop-tap X,Y` (tap 查看桌面) before sampling
 """
 import argparse
 import json
@@ -20,6 +25,9 @@ import statistics
 import subprocess
 import sys
 import time
+
+DEFAULT_PACKAGE = "io.github.hero476.astrbot"
+KNOWN_PORTS = (6185, 3001, 6081, 5920, 6099)
 
 
 def adb(*args, timeout=30):
@@ -37,8 +45,11 @@ def device_uid(package: str) -> int:
     return int(match.group(1))
 
 
+def uid_names(uid: int):
+    return {str(uid), f"u0_a{uid - 10000}"}
+
+
 def listening(ports) -> dict:
-    """Reads /proc/net/tcp{,6} on the device and returns {port: listening}."""
     found = {}
     for table in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
@@ -47,7 +58,7 @@ def listening(ports) -> dict:
             continue
         for line in text.splitlines()[1:]:
             fields = line.split()
-            if len(fields) < 4 or fields[3] != "0A":  # 0A = LISTEN
+            if len(fields) < 4 or fields[3] != "0A":
                 continue
             try:
                 port = int(fields[1].split(":")[1], 16)
@@ -56,6 +67,38 @@ def listening(ports) -> dict:
             if port in ports:
                 found[port] = True
     return {port: found.get(port, False) for port in ports}
+
+
+def basename(raw: str) -> str:
+    value = (raw or "").strip().split()[0] if (raw or "").strip() else ""
+    value = value.rsplit("/", 1)[-1]
+    return value[:64] if value else "unknown"
+
+
+def classify_process(raw_name: str, cmdline: str) -> str:
+    text = f"{raw_name} {cmdline}".lower()
+    name = basename(raw_name).lower()
+    if "websockify" in text or "novnc" in text:
+        return "websockify"
+    if name == "xvfb" or "/xvfb" in text or " xvfb" in text:
+        return "Xvfb"
+    if "x11vnc" in text:
+        return "x11vnc"
+    if "fluxbox" in text:
+        return "fluxbox"
+    if "dbus" in text:
+        return "dbus"
+    if "napcat" in text or "loadnapcat" in text:
+        return "qq-napcat"
+    if name == "qq" or "/opt/qq/" in text or "linuxqq" in text:
+        return "qq-direct"
+    if "astrbot" in text or "launch_astrbot" in text:
+        return "astrbot-python"
+    if "proot" in text or "libprocess-runner" in text or "process-runner" in text:
+        return "prive/loader"
+    if "python" in text:
+        return "python"
+    return "other"
 
 
 def app_meminfo(package: str) -> dict:
@@ -70,11 +113,29 @@ def app_meminfo(package: str) -> dict:
     ):
         match = re.search(pattern, text)
         result[key] = int(match.group(1)) if match else None
+    isolated = []
+    sections = list(re.finditer(r"\*\* MEMINFO in pid (\d+) \[([^\]]+)\]\*\*", text))
+    for index, match in enumerate(sections):
+        end = sections[index + 1].start() if index + 1 < len(sections) else len(text)
+        block = text[match.end():end]
+        pss = re.search(r"TOTAL PSS:\s+(\d+)", block) or re.search(r"TOTAL:\s+(\d+)", block)
+        isolated.append({
+            "pid": int(match.group(1)),
+            "process": match.group(2),
+            "total_pss_kb": int(pss.group(1)) if pss else None,
+            "webview_renderer": "webview" in match.group(2).lower() or "sandboxed" in match.group(2).lower(),
+        })
+    result["dumpsys_processes"] = isolated
+    result["isolated_processes_included"] = bool(sections)
+    result["isolated_note"] = (
+        "parsed per-process sections from dumpsys meminfo; WebView renderer may use an isolated UID"
+        if sections else "no per-process sections parsed; isolated WebView renderer not included"
+    )
     return result
 
 
 def guest_processes(uid: int) -> dict:
-    """RSS / PSS of every process owned by the app uid (PRoot guest processes included)."""
+    """Same-UID guest processes with role/basename classification (never full cmdline)."""
     text = adb("shell", "ps", "-A", "-o", "PID,USER,NAME")
     processes = {}
     for line in text.splitlines()[1:]:
@@ -82,9 +143,16 @@ def guest_processes(uid: int) -> dict:
         if len(parts) != 3:
             continue
         pid, user, name = parts
-        if not pid.isdigit() or user not in (str(uid), f"u0_a{uid - 10000}"):
+        if not pid.isdigit() or user not in uid_names(uid):
             continue
-        if name.startswith("ps") or name.startswith("cat") or name.startswith("sh"):
+        raw_cmdline = ""
+        try:
+            raw_cmdline = adb("shell", "cat", f"/proc/{pid}/cmdline").replace("\x00", " ").strip()
+        except RuntimeError:
+            pass
+        display_name = basename(raw_cmdline.split(" ")[0] if raw_cmdline else name)
+        role = classify_process(name, raw_cmdline)
+        if display_name in ("ps", "cat", "sh") and role == "other":
             continue
         status = adb("shell", "cat", f"/proc/{pid}/status")
         rss = re.search(r"VmRSS:\s+(\d+)\s+kB", status)
@@ -95,7 +163,8 @@ def guest_processes(uid: int) -> dict:
             smaps = ""
         pss = re.search(r"^Pss:\s+(\d+)\s+kB", smaps, re.MULTILINE)
         processes[pid] = {
-            "name": name,
+            "name": display_name,
+            "role": role,
             "rss_kb": int(rss.group(1)) if rss else None,
             "hwm_kb": int(hwm.group(1)) if hwm else None,
             "pss_kb": int(pss.group(1)) if pss else None,
@@ -119,14 +188,19 @@ def sample(package, uid, phase) -> dict:
         "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "app": app_meminfo(package),
         "guest_processes": guest_processes(uid),
+        "ports": listening(KNOWN_PORTS),
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--package", default="io.astrbot.android.napcatdebug")
+    parser.add_argument("--package", default=DEFAULT_PACKAGE)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--out")
+    parser.add_argument("--label", default="sample")
+    parser.add_argument("--include-ui-phases", action="store_true")
+    parser.add_argument("--desktop-tap", help="X,Y tap for 查看桌面; enables desktop_view phase")
+    parser.add_argument("--ui-wait", type=float, default=8.0)
     args = parser.parse_args()
 
     devices = adb("devices").splitlines()[1:]
@@ -144,7 +218,14 @@ def main() -> int:
         adb("shell", "am", "force-stop", package)
         adb("shell", "am", "start", "-W", "-n", f"{package}/.MainActivity")
         time.sleep(8)
-        phases = [sample(package, uid, "cold_home")]
+        cold = sample(package, uid, "cold_home")
+        cold_ports = cold["ports"]
+        cold["cold_home_contaminated"] = any(cold_ports.get(port) for port in (6185, 3001, 6081))
+        cold["cold_home_note"] = (
+            "desired services were auto-reconciled by MainActivity.onStart; stop desired_* before baseline"
+            if cold["cold_home_contaminated"] else "no AstrBot/NapCat/noVNC ports listening at cold_home"
+        )
+        phases = [cold]
         if wait_ports({6185}, timeout=180):
             phases.append(sample(package, uid, "astrbot_ready"))
         else:
@@ -153,6 +234,18 @@ def main() -> int:
             phases.append(sample(package, uid, "napcat_ready"))
         else:
             print("WARN: NapCat/noVNC ports not detected (scan and start the QQ takeover first)", file=sys.stderr)
+        if args.include_ui_phases:
+            adb("shell", "am", "start", "-W", "-n", f"{package}/.DesktopWebUiActivity")
+            time.sleep(args.ui_wait)
+            phases.append(sample(package, uid, "qr_panel"))
+            if args.desktop_tap:
+                try:
+                    x, y = args.desktop_tap.split(",", 1)
+                    adb("shell", "input", "tap", x.strip(), y.strip())
+                except ValueError:
+                    print("WARN: --desktop-tap must be X,Y", file=sys.stderr)
+                time.sleep(args.ui_wait)
+                phases.append(sample(package, uid, "desktop_view"))
         runs.append({"run": run, "phases": phases})
 
     def median(values):
@@ -160,7 +253,7 @@ def main() -> int:
         return int(statistics.median(clean)) if clean else None
 
     summary = {}
-    for phase in ("cold_home", "astrbot_ready", "napcat_ready"):
+    for phase in ("cold_home", "astrbot_ready", "napcat_ready", "qr_panel", "desktop_view"):
         entries = []
         for run in runs:
             for item in run["phases"]:
@@ -170,6 +263,7 @@ def main() -> int:
             summary[phase] = None
             continue
         names = sorted({p["name"] for e in entries for p in e["guest_processes"].values()})
+        roles = sorted({p["role"] for e in entries for p in e["guest_processes"].values()})
         summary[phase] = {
             "app_pss_kb_median": median([e["app"]["total_pss_kb"] for e in entries]),
             "app_rss_kb_median": median([e["app"]["total_rss_kb"] for e in entries]),
@@ -184,10 +278,15 @@ def main() -> int:
                 name: median([p["pss_kb"] for e in entries for p in e["guest_processes"].values() if p["name"] == name])
                 for name in names
             },
+            "guest_pss_kb_median_by_role": {
+                role: median([p["pss_kb"] for e in entries for p in e["guest_processes"].values() if p["role"] == role])
+                for role in roles
+            },
+            "isolated_processes_present": any(e["app"].get("isolated_processes_included") for e in entries),
             "samples": len(entries),
         }
 
-    report = {"package": package, "runs": runs, "summary": summary}
+    report = {"label": args.label, "package": package, "runs": runs, "summary": summary}
     text = json.dumps(report, ensure_ascii=False, indent=2)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as stream:

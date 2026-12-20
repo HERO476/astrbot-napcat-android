@@ -1439,6 +1439,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
             // Cap glibc per-thread arenas: AstrBot's thread pool otherwise keeps several 64 MiB
             // arenas resident after startup, which shows up in the app's RSS as guest memory.
             "export MALLOC_ARENA_MAX=2; " +
+            "export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1; " +
             "export ASTRBOT_MANAGER_OWNED_SERVICE=1; " +
             "export ASTRBOT_MANAGER_OBSERVATION_NONCE=${requireNotNull(nonce)}; " +
             "if test -f /persistent/manager/astrbot-initial-password; then " +

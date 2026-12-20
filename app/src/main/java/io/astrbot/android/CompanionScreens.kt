@@ -38,6 +38,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.ServiceId
 import io.astrbot.android.runtime.*
@@ -572,7 +573,7 @@ internal fun rememberElapsedSeconds(active: Boolean, startedAtMillis: Long): Lon
         if (active) {
             while (true) {
                 now = System.currentTimeMillis()
-                delay(500)
+                delay(1000)
             }
         }
     }
@@ -625,19 +626,24 @@ internal fun QqScreen(
     val napcatElapsed = rememberElapsedSeconds(napcat.starting, napcat.startStartedAtMillis)
     val operationElapsed = rememberElapsedSeconds(manager.executing, manager.operationStartedAtMillis)
 
-    LaunchedEffect(napcat.running, napcat.configuration, showLogs, expanded) {
-        var tick = 0
-        while (isActive) {
-            configuration = withContext(Dispatchers.IO) { runCatching { repo.configuration() }.getOrDefault(configuration) }
-            if (configuration.programInstalled) {
-                val next = withContext(Dispatchers.IO) {
-                    runCatching { repo.probe(queryLogin = false) }.getOrNull()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, napcat.running, napcat.configuration, showLogs, expanded) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var tick = 0
+            while (isActive) {
+                if (tick % 2 == 0) {
+                    configuration = withContext(Dispatchers.IO) { runCatching { repo.configuration() }.getOrDefault(configuration) }
                 }
-                if (next != null) probe = next
+                if (configuration.programInstalled) {
+                    val next = withContext(Dispatchers.IO) {
+                        runCatching { repo.probe(queryLogin = false) }.getOrNull()
+                    }
+                    if (next != null) probe = next
+                }
+                if (logsVisible) logs = withContext(Dispatchers.IO) { runCatching { repo.diagnosticTail() }.getOrDefault("") }
+                tick++
+                delay(if (logsVisible) 1500 else 2500)
             }
-            if (logsVisible) logs = withContext(Dispatchers.IO) { runCatching { repo.diagnosticTail() }.getOrDefault("") }
-            tick++
-            delay(if (logsVisible) 1500 else 2500)
         }
     }
     LaunchedEffect(manager.completedOperation, pendingReinstall) {
@@ -684,16 +690,24 @@ internal fun QqScreen(
                 napcat.running -> "等待扫码登录（NapCat.Shell 无窗口模式，二维码只在 App 页显示）"
                 else -> "未登录"
             }, !account.isNullOrBlank())
-            StatusLine("登录二维码", when {
-                !account.isNullOrBlank() -> "已登录"
-                napcat.qrExpired -> "已过期，请点“刷新二维码”重新生成"
-                napcat.qrScanned -> "已被扫描，等待手机 QQ 确认"
-                napcat.qrCodeReady -> "已生成（点“打开二维码桌面”查看）"
-                napcat.running -> "正在生成 / 等待 cache/qrcode.png…"
-                napcat.webUiListening -> "NapCat 服务已监听，等待二维码生成…"
-                napcat.starting -> "生成中（${napCatStartStepLabel(napcat.startStep)}）"
-                else -> "未生成"
-            }, napcat.qrCodeReady && !napcat.qrExpired)
+            if (account.isNullOrBlank()) {
+                StatusLine("登录二维码", when {
+                    napcat.qrExpired -> "已过期，请点“刷新二维码”重新生成"
+                    napcat.qrScanned -> "已被扫描，等待手机 QQ 确认"
+                    napcat.qrCodeReady -> "已生成（点“打开二维码桌面”查看）"
+                    napcat.running -> "正在生成 / 等待 cache/qrcode.png…"
+                    napcat.webUiListening -> "NapCat 服务已监听，等待二维码生成…"
+                    napcat.starting -> "生成中（${napCatStartStepLabel(napcat.startStep)}）"
+                    else -> "未生成"
+                }, when {
+                    napcat.qrExpired -> false
+                    napcat.qrScanned -> null
+                    napcat.qrCodeReady -> true
+                    else -> null
+                })
+            } else {
+                StatusLine("登录二维码", "已登录，无需扫码", true)
+            }
             StatusLine("OneBot 反向 WS", if (napcat.astrBotPlatform) "已写入 AstrBot 配置" else "未配置", napcat.astrBotPlatform)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PortChip("OneBot 3001", probe.oneBotListening || napcat.oneBotListening)
@@ -923,6 +937,12 @@ private fun PortChip(label: String, ok: Boolean) {
 
 // ---------------------------------------------------------------- Persona
 
+internal data class PersonaGroupSection(
+    val id: String,
+    val name: String,
+    val order: Int,
+    val personas: List<CompanionPersona>,
+)
 @Composable
 internal fun PersonaScreen(
     context: Context,
@@ -940,8 +960,34 @@ internal fun PersonaScreen(
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmAction by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedGroup by rememberSaveable { mutableStateOf("all") }
 
     val allPersonas = remember(snapshot.presets, snapshot.custom) { snapshot.presets + snapshot.custom }
+    val groupSections = remember(snapshot.presets) {
+        snapshot.presets.groupBy { it.groupId }.map { (id, items) ->
+            val first = items.first()
+            PersonaGroupSection(id, first.groupName, first.groupOrder, items)
+        }.sortedBy { it.order }
+    }
+    val filterChips: @Composable () -> Unit = {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(selected = selectedGroup == "all", onClick = { selectedGroup = "all" }, label = { Text("全部") })
+            groupSections.forEach { group ->
+                FilterChip(selected = selectedGroup == group.id, onClick = { selectedGroup = group.id },
+                    label = { Text("${group.name} ${group.personas.size}") })
+            }
+            if (snapshot.custom.isNotEmpty()) {
+                FilterChip(selected = selectedGroup == "custom", onClick = { selectedGroup = "custom" },
+                    label = { Text("自定义人格 ${snapshot.custom.size}") })
+            }
+        }
+    }
+    val visibleGroups = if (selectedGroup == "all" || selectedGroup == "custom") groupSections
+        else groupSections.filter { it.id == selectedGroup }
+    val showCustom = (selectedGroup == "all" || selectedGroup == "custom") && snapshot.custom.isNotEmpty()
 
     suspend fun runAction(success: String, failurePrefix: String, action: suspend () -> Result<Unit>) {
         busy = true
@@ -976,15 +1022,23 @@ internal fun PersonaScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 statusSection()
-                ManagerSection("预置人格（${snapshot.presets.size}）") {
-                    if (snapshot.presets.isEmpty()) Text("暂无预置人格", style = MaterialTheme.typography.bodySmall)
-                    snapshot.presets.forEach { persona ->
-                        PersonaListRow(persona, snapshot.defaultId == persona.id, selectedId == persona.id) {
-                            selectedId = persona.id
+                filterChips()
+                if (visibleGroups.isEmpty() && !showCustom) {
+                    Text("这个分组还没有人格，换一个看看吧", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (selectedGroup != "custom") {
+                    visibleGroups.forEach { group ->
+                        ManagerSection("${group.name}（${group.personas.size}）") {
+                            group.personas.forEach { persona ->
+                                PersonaListRow(persona, snapshot.defaultId == persona.id, selectedId == persona.id) {
+                                    selectedId = persona.id
+                                }
+                            }
                         }
                     }
                 }
-                if (snapshot.custom.isNotEmpty()) {
+                if (showCustom) {
                     ManagerSection("自定义人格（${snapshot.custom.size}）") {
                         snapshot.custom.forEach { persona ->
                             PersonaListRow(persona, snapshot.defaultId == persona.id, selectedId == persona.id) {
@@ -1031,19 +1085,28 @@ internal fun PersonaScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             statusSection()
-            ManagerSection("预置人格（${snapshot.presets.size}）") {
-                snapshot.presets.forEach { persona ->
-                    PersonaCard(
-                        persona = persona, isDefault = snapshot.defaultId == persona.id, dbReady = snapshot.dbReady, busy = busy,
-                        onPreview = { previewId = persona.id },
-                        onEdit = { editingId = persona.id },
-                        onSetDefault = { confirmAction = "default"; confirmId = persona.id },
-                        onRestore = { confirmAction = "restore"; confirmId = persona.id },
-                        onDelete = { confirmAction = "delete"; confirmId = persona.id },
-                    )
+            filterChips()
+            if (visibleGroups.isEmpty() && !showCustom) {
+                Text("这个分组还没有人格，换一个看看吧", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (selectedGroup != "custom") {
+                visibleGroups.forEach { group ->
+                    ManagerSection("${group.name}（${group.personas.size}）") {
+                        group.personas.forEach { persona ->
+                            PersonaCard(
+                                persona = persona, isDefault = snapshot.defaultId == persona.id, dbReady = snapshot.dbReady, busy = busy,
+                                onPreview = { previewId = persona.id },
+                                onEdit = { editingId = persona.id },
+                                onSetDefault = { confirmAction = "default"; confirmId = persona.id },
+                                onRestore = { confirmAction = "restore"; confirmId = persona.id },
+                                onDelete = { confirmAction = "delete"; confirmId = persona.id },
+                            )
+                        }
+                    }
                 }
             }
-            if (snapshot.custom.isNotEmpty()) {
+            if (showCustom) {
                 ManagerSection("自定义人格（${snapshot.custom.size}）") {
                     snapshot.custom.forEach { persona ->
                         PersonaCard(
@@ -1065,9 +1128,13 @@ internal fun PersonaScreen(
         AlertDialog(
             modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
             onDismissRequest = { previewId = null },
-            title = { Text("预览 · ${previewPersona.id}") },
+            title = { Text("预览 · ${previewPersona.displayName}") },
             text = {
                 Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (previewPersona.summary.isNotBlank() || previewPersona.category.isNotBlank()) {
+                        Text(listOf(previewPersona.category, previewPersona.summary).filter { it.isNotBlank() }.joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     if (previewPersona.beginDialogs.isNotEmpty()) {
                         Text("开场白：", style = MaterialTheme.typography.titleSmall)
                         Text(previewPersona.beginDialogs.joinToString("\n"), style = MaterialTheme.typography.bodySmall)
@@ -1134,14 +1201,19 @@ private fun PersonaListRow(persona: CompanionPersona, isDefault: Boolean, select
     ) {
         Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(persona.id, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(persona.displayName, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 if (isDefault) Text("默认", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 Text(if (persona.inDb) " · 已入库" else " · 未入库", style = MaterialTheme.typography.labelSmall,
                     color = if (persona.inDb) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(persona.prompt.lineSequence().firstOrNull()?.take(80).orEmpty().ifBlank { "（空提示词）" },
+            Text(persona.summaryOrFallback,
                 style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val metaLine = (listOf(persona.category) + persona.tags.take(2)).filter { it.isNotBlank() }.joinToString(" · ")
+            if (metaLine.isNotBlank()) {
+                Text(metaLine, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
@@ -1216,14 +1288,19 @@ private fun PersonaCard(
     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(persona.id, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(persona.displayName, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 if (isDefault) Text("默认", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 if (persona.inDb) Text(" · 已入库", style = MaterialTheme.typography.labelSmall, color = Color(0xFF159B71))
                 else Text(" · 未入库", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(persona.prompt.lineSequence().firstOrNull()?.take(80).orEmpty().ifBlank { "（空提示词）" },
+            Text(persona.summaryOrFallback,
                 style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val metaLine = (listOf(persona.category) + persona.tags.take(2)).filter { it.isNotBlank() }.joinToString(" · ")
+            if (metaLine.isNotBlank()) {
+                Text(metaLine, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TouchTextButton(onClick = onPreview, enabled = !busy) { Text("预览") }
                 TouchTextButton(onClick = onEdit, enabled = !busy && dbReady && persona.inDb) { Text("编辑") }
@@ -1482,7 +1559,7 @@ private fun SettingsMenuList(
             onNavigate(CompanionScreen.AI)
         }
         SettingsMenuRow("QQ", R.drawable.platform_qq, "QQ 接管、扫码、日志与自动好友", active) { onNavigate(CompanionScreen.QQ) }
-        SettingsMenuRow("人格", R.drawable.ic_persona, "默认：${persona.defaultId ?: "可爱"} · 预置 ${persona.presets.size.ifZero(8)} 个", active) {
+        SettingsMenuRow("人格", R.drawable.ic_persona, "默认：${persona.defaultId ?: "可爱"} · 预置 ${persona.presets.size.ifZero(22)} 个", active) {
             onNavigate(CompanionScreen.PERSONA)
         }
         SettingsMenuRow("权限", R.drawable.ic_notification,
