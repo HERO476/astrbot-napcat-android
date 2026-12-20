@@ -87,6 +87,7 @@ internal interface NapCatEnvironment {
         return napCatQrCodePresent() && (modified <= 0L || modified > sinceMillis)
     }
     fun clearQrCode() = Unit
+    fun rememberAccount(account: String) = Unit
     fun napCatHeadlessReady(): Boolean = false
     fun launchCommandDescription(): String = ""
     fun prepareAssets()
@@ -144,6 +145,8 @@ private class DefaultNapCatEnvironment(private val context: Context) : NapCatEnv
     override fun napCatQrCodeAvailable(sinceMillis: Long): Boolean = repository.qrCodeAvailable(sinceMillis)
 
     override fun clearQrCode() { runCatching { repository.clearQrCode() } }
+
+    override fun rememberAccount(account: String) { repository.rememberAccount(account) }
 
     override fun napCatHeadlessReady(): Boolean =
         portListening(NapCatRepository.WEBUI_PORT) || portListening(NapCatRepository.ONEBOT_PORT)
@@ -610,6 +613,12 @@ class NapCatEngine internal constructor(
                                 webUiListening = serviceReady)
                         }
                         val currentUin = NapCatStore.state.value.onlineUin
+                        if (!currentUin.isNullOrBlank() && currentUin != previousUin) {
+                            // Persist the account automatically so update/restart uses fast login (-q uin)
+                            // without requiring the user to tap “登录后应用账号”.
+                            runCatching { env.rememberAccount(currentUin) }
+                                .onFailure { logLine("[QQ] failed to persist account number: ${it.javaClass.simpleName}") }
+                        }
                         if (probe.loginState != LoginProbeState.UNKNOWN && currentUin != previousUin) {
                             logLine("[QQ] login state: ${currentUin ?: "none"} " +
                                 "(previous=${previousUin ?: "none"}, state=${probe.loginState}, " +

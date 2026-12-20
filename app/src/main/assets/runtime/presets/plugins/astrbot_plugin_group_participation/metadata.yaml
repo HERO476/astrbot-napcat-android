@@ -1,0 +1,6 @@
+name: astrbot_plugin_group_participation
+display_name: 群聊智能参与
+author: astrbot_android_manager
+desc: 群聊默认智能参与：先判断是否该接话，通过后按群冷却与每小时上限放行正常 LLM 回复；失败默认沉默。
+version: 1.0.0
+astrbot_version: '>=4.29.1,<4.30'

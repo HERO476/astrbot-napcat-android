@@ -63,10 +63,15 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private lateinit var qrToggleButton: Button
     private lateinit var toolbarToggle: TextView
     private lateinit var statusText: TextView
+    private lateinit var successCard: LinearLayout
+    private lateinit var successDetail: TextView
     private var qrImageStamp: Long = -1L
     private var preferDesktopView = false
     private var qrEligibleNow = false
     private var qrPanelShown = false
+    private var autoOpened = false
+    private var loginHandled = false
+    private var lastOnlineUin: String? = null
     private val napCatRepo by lazy { NapCatRepository(this) }
     private val exportLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         if (uri != null) {
@@ -245,13 +250,42 @@ class DesktopWebUiActivity : LocalizedActivity() {
         qrPanel.visibility = View.GONE
         content.addView(qrPanel, FrameLayout.LayoutParams(-1, -1))
         content.addView(recovery, FrameLayout.LayoutParams(-1, -1))
+        successCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER
+            setPadding(dp(24), dp(24), dp(24), dp(24)); setBackgroundColor(background)
+        }
+        successCard.addView(TextView(this).apply {
+            text = "QQ 已登录"; textSize = 20f; setTextColor(foreground); gravity = android.view.Gravity.CENTER
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }, LinearLayout.LayoutParams(-1, -2))
+        successDetail = TextView(this).apply {
+            text = "登录成功，登录态已保存在本机；覆盖更新或重启后应自动恢复。\n如需查看 Ubuntu 桌面，请点击下方「查看桌面」。"
+            textSize = 14f; setTextColor(foreground); gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(12))
+        }
+        successCard.addView(successDetail, LinearLayout.LayoutParams(-1, -2))
+        val successButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER }
+        successButtons.addView(Button(this).apply {
+            text = "返回"
+            setOnClickListener { finish() }
+        }, LinearLayout.LayoutParams(-2, -2))
+        successButtons.addView(Button(this).apply {
+            text = "查看桌面"
+            setOnClickListener { preferDesktopView = true; updateRecovery() }
+        }, LinearLayout.LayoutParams(-2, -2))
+        successCard.addView(successButtons, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+        successCard.visibility = View.GONE
+        content.addView(successCard, FrameLayout.LayoutParams(-1, -1))
         layout.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(layout)
+        autoOpened = intent.getBooleanExtra(EXTRA_AUTO_OPENED, false)
+        preferDesktopView = false
         pendingBrowserState = savedInstanceState?.getBundle("browser")
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
-                    qrPanel.visibility == View.VISIBLE -> { preferDesktopView = true; updateRecovery() }
+                    successCard.visibility == View.VISIBLE -> finish()
+                    qrPanel.visibility == View.VISIBLE -> finish()
                     recovery.visibility != View.VISIBLE && webView?.canGoBack() == true -> webView?.goBack()
                     else -> finish()
                 }
@@ -684,8 +718,16 @@ class DesktopWebUiActivity : LocalizedActivity() {
             expired -> "二维码已过期（${ageSec}s 前生成）。NapCat.Shell 无窗口模式，桌面不会显示二维码；" +
                 "请点击「重新生成二维码」获取新的二维码。"
             napcat.qrScanned -> "二维码已被扫描，请在手机 QQ 上确认登录…（未确认前不会变为已登录；过期后请刷新二维码）"
-            else -> "NapCat.Shell 为无窗口模式：Ubuntu 桌面不会出现 QQ 登录窗口，二维码只在本页显示。\n" +
-                "请用手机 QQ 扫描上方二维码，并在手机上确认登录。"
+            else -> {
+                val savedLogin = runCatching { napCatRepo.hasSavedLoginState() }.getOrDefault(false)
+                if (savedLogin) {
+                    "NapCat.Shell 为无窗口模式：Ubuntu 桌面不会出现 QQ 登录窗口，二维码只在本页显示。\n" +
+                        "检测到已保存的登录态，正在尝试自动恢复；若 QQ 侧会话已过期或长时间仍需扫码，请点击「重新生成二维码」重新登录。"
+                } else {
+                    "NapCat.Shell 为无窗口模式：Ubuntu 桌面不会出现 QQ 登录窗口，二维码只在本页显示。\n" +
+                        "未检测到已保存的登录态，需要重新扫码登录；请用手机 QQ 扫描上方二维码并确认。"
+                }
+            }
         }
         qrRefreshButton.text = if (expired) "重新生成二维码" else "刷新二维码"
         qrRefreshButton.isEnabled = napcat.running && !napcat.busy && !napcat.starting
@@ -698,13 +740,41 @@ class DesktopWebUiActivity : LocalizedActivity() {
         val state = DesktopStore.state.value
         val napcat = NapCatStore.state.value
         val manager = RuntimeStore.state.value
+        val loggedIn = !napcat.onlineUin.isNullOrBlank()
+        if (!loggedIn && !lastOnlineUin.isNullOrBlank()) {
+            // A new login flow starts from a logged-out state: reset explicit desktop preference.
+            preferDesktopView = false
+            loginHandled = false
+        }
+        lastOnlineUin = napcat.onlineUin
+        if (loggedIn && !preferDesktopView) {
+            // Login success never auto-opens the empty Ubuntu desktop/noVNC WebView.
+            releaseWebView()
+            qrPanel.visibility = View.GONE
+            if (autoOpened) {
+                if (!loginHandled) {
+                    loginHandled = true
+                    toast(this, "QQ 已登录")
+                    finish()
+                }
+                return
+            }
+            successCard.visibility = View.VISIBLE
+            recovery.visibility = View.GONE
+            qrToggleButton.visibility = View.GONE
+            toolbarToggle.visibility = View.VISIBLE
+            toolbarToggle.text = "查看桌面"
+            statusText.text = "QQ 已登录"
+            return
+        }
+        successCard.visibility = View.GONE
         val relevantError = qrPageRelevantError(napcat.error, manager.error, manager.problem?.operation,
             napcat.running, napcat.onlineUin, state.configuration.installed)
         val busy = state.busy || napcat.busy || manager.busy
         val desktopStarting = state.running && !state.webUiReady && state.error == null
         val showQr = updateQrPanel(napcat)
         val headlessWaiting = napcat.running && napcat.onlineUin.isNullOrBlank() && !preferDesktopView
-        // Logged-in NapCat must not be covered by stale/unrelated manager errors; show desktop/noVNC.
+        // Logged-in NapCat in explicit desktop view must not be covered by stale/unrelated manager errors.
         val shouldShow = !showQr && (!state.configuration.installed || !state.running || !state.webUiReady || state.error != null ||
             failure || noVncState != "connected" || !napcat.running || napcat.starting || relevantError != null ||
             headlessWaiting || (manager.executing && !napcat.running))
@@ -786,6 +856,10 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private fun exportDiagnostics() {
         runCatching { exportLauncher.launch("astrbot-diagnostics.zip") }
             .onFailure { toast(this, it.message ?: "无法打开导出位置") }
+    }
+
+    companion object {
+        const val EXTRA_AUTO_OPENED = "autoOpened"
     }
 
     private fun showDiagnostics() {

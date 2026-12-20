@@ -1441,6 +1441,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
             "export MALLOC_ARENA_MAX=2; " +
             "export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1; " +
             "export ASTRBOT_MANAGER_OWNED_SERVICE=1; " +
+            "export ASTRBOT_MANAGER_AI_DENY_DEVICE=1; " +
             "export ASTRBOT_MANAGER_OBSERVATION_NONCE=${requireNotNull(nonce)}; " +
             "if test -f /persistent/manager/astrbot-initial-password; then " +
             "export ASTRBOT_DASHBOARD_INITIAL_PASSWORD=\"\$(cat /persistent/manager/astrbot-initial-password)\"; fi; " +

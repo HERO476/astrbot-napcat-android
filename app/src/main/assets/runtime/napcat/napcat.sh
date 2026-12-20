@@ -52,6 +52,16 @@ uin=""
 if test -s "$napcat_root/qq-number"; then
     uin="$(tr -cd '0-9' < "$napcat_root/qq-number")"
 fi
+# Fallback: recover the saved account from NapCat's generated onebot11_<uin>.json if qq-number is absent.
+if test -z "$uin"; then
+    for config_file in "$program"/config/onebot11_*.json; do
+        test -e "$config_file" || continue
+        config_base="${config_file##*/onebot11_}"
+        config_base="${config_base%.json}"
+        config_uin="$(printf '%s' "$config_base" | tr -cd '0-9')"
+        if test -n "$config_uin"; then uin="$config_uin"; fi
+    done
+fi
 args=()
 if test -n "$uin"; then
     args=(-q "$uin")

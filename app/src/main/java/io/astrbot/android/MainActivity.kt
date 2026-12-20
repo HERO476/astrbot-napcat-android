@@ -50,6 +50,7 @@ internal enum class CompanionScreen(val title: String, val icon: Int) {
     HOME("首页", R.drawable.ic_home),
     AI("AI 接入", R.drawable.ic_ai),
     QQ("QQ 接管", R.drawable.platform_qq),
+    CHAT_SETTINGS("聊天设置", R.drawable.ic_persona),
     PERSONA("人格", R.drawable.ic_persona),
     PERMISSIONS("权限", R.drawable.ic_notification),
     UPDATE("检查更新", R.drawable.ic_update),
@@ -145,7 +146,7 @@ private fun CompanionRoot(activity: MainActivity) {
             lastOperationFailed = failure,
         )
         // Always navigate to the QR page first; busy/running/failed taps only navigate.
-        if (decision.openQrPage) openQr(activity)
+        if (decision.openQrPage) openQr(activity, autoOpened = true)
         val action = decision.startupAction ?: return
         queuedNext = decision.queuedNext
         queuedRequest = runCatching { RuntimeService.command(activity, action) }
@@ -297,6 +298,11 @@ private fun CompanionRoot(activity: MainActivity) {
                                 context = context, manager = manager, napcat = napcat, desktop = desktop, layout = widthClass,
                                 onTakeover = { takeover() }, onMessage = { message = it },
                                 onQueued = { queuedNext = it },
+                                onNavigate = { screen = it; settingsSection = null },
+                            )
+                            CompanionScreen.CHAT_SETTINGS -> ChatSettingsScreen(
+                                context = context, manager = manager, napcat = napcat,
+                                onTakeover = { takeover() }, onMessage = { message = it },
                             )
                             CompanionScreen.PERSONA -> PersonaScreen(
                                 context = context, repo = personaRepo, snapshot = personaState, layout = widthClass,
@@ -323,8 +329,11 @@ private fun CompanionRoot(activity: MainActivity) {
     }
 }
 
-private fun openQr(context: Context) {
-    runCatching { context.startActivity(Intent(context, DesktopWebUiActivity::class.java)) }
+private fun openQr(context: Context, autoOpened: Boolean = false) {
+    runCatching {
+        context.startActivity(Intent(context, DesktopWebUiActivity::class.java)
+            .putExtra(DesktopWebUiActivity.EXTRA_AUTO_OPENED, autoOpened))
+    }
 }
 
 @Composable

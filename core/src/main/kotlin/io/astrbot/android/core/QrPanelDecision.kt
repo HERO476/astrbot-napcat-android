@@ -34,9 +34,9 @@ fun decideQrPanel(
  * Once NapCat is running and logged in, unrelated stale manager errors must not cover noVNC.
  */
 /**
- * noVNC WebView may only be created/loaded when the page is STARTED and either the user explicitly
- * chose desktop or NapCat is already running and logged in. starting/failed/stopped must never
- * create a background WebView behind the QR panel/recovery overlay.
+ * noVNC WebView is only created/loaded when the page is STARTED and the user explicitly chose
+ * 「查看桌面」. Login success must never auto-open the Ubuntu desktop/noVNC WebView, even when
+ * NapCat is running and logged in. starting/failed/stopped also never create a background WebView.
  */
 fun shouldLoadQrPageDesktopWebView(
     preferDesktop: Boolean,
@@ -45,7 +45,7 @@ fun shouldLoadQrPageDesktopWebView(
     lifecycleStarted: Boolean,
 ): Boolean {
     if (!lifecycleStarted) return false
-    return preferDesktop || (napcatRunning && !onlineUin.isNullOrBlank())
+    return preferDesktop
 }
 
 fun qrPageRelevantError(

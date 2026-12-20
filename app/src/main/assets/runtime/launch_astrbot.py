@@ -28,6 +28,8 @@ if (session.get("schema") != 1 or session.get("nonce") != nonce
     raise RuntimeError("Invalid local manager session")
 os.environ["ASTRBOT_DESKTOP_MANAGED"] = "1"
 os.environ["ASTRBOT_DESKTOP_SESSION_SECRET"] = session["secret"]
+# AI-side refusal flag inherited by AstrBot tools/plugins/child shells; manual App terminal is unaffected.
+os.environ["ASTRBOT_MANAGER_AI_DENY_DEVICE"] = "1"
 del session
 target = Path("/manager/astrbot-startup.json")
 log_policy = "pending"

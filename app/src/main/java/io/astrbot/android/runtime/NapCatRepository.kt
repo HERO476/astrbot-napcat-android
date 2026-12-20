@@ -32,6 +32,39 @@ import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+data class NapCatContact(val id: String, val name: String, val group: Boolean)
+
+/** Preserves NapCat's full nested cache tree (e.g. cache/session) across upgrades. */
+internal object NapCatFileMigration {
+    fun copyCacheTree(
+        source: File,
+        target: File,
+        maxFileBytes: Long = 64L * 1024 * 1024,
+        maxTotalBytes: Long = 256L * 1024 * 1024,
+    ): Boolean {
+        var total = 0L
+        fun copy(src: File, dst: File) {
+            if (java.nio.file.Files.isSymbolicLink(src.toPath())) return
+            if (src.isDirectory) {
+                dst.mkdirs()
+                src.listFiles().orEmpty().forEach { child -> copy(child, File(dst, child.name)) }
+            } else if (src.isFile) {
+                val length = src.length()
+                if (length > maxFileBytes || total + length > maxTotalBytes) return
+                dst.parentFile?.mkdirs()
+                src.copyTo(dst, overwrite = true)
+                total += length
+            }
+        }
+        return runCatching {
+            if (!source.isDirectory) return@runCatching false
+            copy(source, target)
+            true
+        }.getOrDefault(false)
+    }
+}
 
 data class NapCatConfiguration(
     val programInstalled: Boolean = false,
@@ -273,16 +306,48 @@ class NapCatRepository(private val context: Context) {
         checkLocalized(entries > 0) { AppText.get(R.string.napcat_extract_failed) }
     }
 
-    /** An upgrade must not discard the account's OneBot/WebUI configuration. */
+    /**
+     * An upgrade/release must preserve login-adjacent runtime data: OneBot/WebUI configuration and
+     * any NapCat cache/session files that live under the program directory. QQ's own login state is
+     * kept separately in qq-home and qq-number and is never replaced here.
+     */
     private fun copyPreviousConfig(pending: File) {
         val config = File(program, "config")
-        if (!config.isDirectory || File(pending, "config").exists()) return
-        val target = File(pending, "config").apply { mkdirs() }
-        config.listFiles().orEmpty().forEach { file ->
-            if (!file.isFile || java.nio.file.Files.isSymbolicLink(file.toPath()) || file.length() > 512 * 1024) return@forEach
-            file.copyTo(File(target, file.name), overwrite = true)
+        if (config.isDirectory && !File(pending, "config").exists()) {
+            val target = File(pending, "config").apply { mkdirs() }
+            config.listFiles().orEmpty().forEach { file ->
+                if (!file.isFile || java.nio.file.Files.isSymbolicLink(file.toPath()) || file.length() > 512 * 1024) return@forEach
+                file.copyTo(File(target, file.name), overwrite = true)
+            }
+        }
+        val cache = File(program, "cache")
+        if (cache.isDirectory) {
+            // Merge into any cache directory shipped by the package, preserving nested session data.
+            val target = File(pending, "cache").apply { mkdirs() }
+            NapCatFileMigration.copyCacheTree(cache, target)
         }
     }
+
+    /** Persist the logged-in QQ number so the next launch can use NapCat/QQ fast login (-q uin). */
+    fun rememberAccount(account: String?) {
+        val value = account?.trim()?.takeIf { it.matches(Regex("[0-9]{5,20}")) } ?: return
+        if (uin() == value && uinFile.isFile) return
+        runCatching {
+            directory.mkdirs()
+            writeTextAtomic(uinFile, value)
+            Os.chmod(uinFile.path, 384)
+        }
+    }
+
+    /** True when local files exist that can support automatic login after a restart/update. */
+    fun hasSavedLoginState(): Boolean = runCatching {
+        if (!uin().isNullOrBlank()) return@runCatching true
+        val home = File(directory, "qq-home")
+        listOf(".config/QQ", ".local/share/QQ", ".config", ".local/share").any { path ->
+            val file = File(home, path)
+            file.isDirectory && file.listFiles().orEmpty().isNotEmpty()
+        }
+    }.getOrDefault(false)
 
     private fun writeMarker() {
         DurableFiles.write(marker, JSONObject().put("schemaVersion", 1)
@@ -369,16 +434,20 @@ class NapCatRepository(private val context: Context) {
         }
     }
 
-    /** Android PRoot stability: keep bypass hooks off and O3 hook mode compatible with v1.0.x. */
+    /**
+     * Android PRoot stability defaults. Only fills missing fields; existing user values in
+     * napcat.json are never overwritten.
+     */
     private fun ensureCompatibilityConfig(config: File) {
         val file = File(config, "napcat.json")
         val document = runCatching { if (file.isFile) JSONObject(file.readText()) else null }.getOrNull()
-            ?: JSONObject().put("fileLog", false).put("consoleLog", true)
-        document.put("consoleLog", true)
-        document.put("o3HookMode", 1)
-        val bypass = document.optJSONObject("bypass") ?: JSONObject()
-        listOf("hook", "window", "module", "process", "container", "js").forEach { bypass.put(it, false) }
-        document.put("bypass", bypass)
+            ?: JSONObject().put("fileLog", false)
+        if (!document.has("consoleLog") || document.isNull("consoleLog")) document.put("consoleLog", true)
+        if (!document.has("o3HookMode") || document.isNull("o3HookMode")) document.put("o3HookMode", 1)
+        val bypass = document.optJSONObject("bypass") ?: JSONObject().also { document.put("bypass", it) }
+        listOf("hook", "window", "module", "process", "container", "js").forEach { key ->
+            if (!bypass.has(key) || bypass.isNull(key)) bypass.put(key, false)
+        }
         val content = document.toString(2) + "\n"
         if (!file.isFile || file.readText() != content) writeJsonAtomic(file, document)
     }
@@ -401,7 +470,10 @@ class NapCatRepository(private val context: Context) {
                 .put("port", ONEBOT_PORT).put("messagePostFormat", "array").put("reportSelfMessage", false)
                 .put("token", secret).put("enableForcePushEvent", true).put("debug", false).put("heartInterval", 30000)
         } else {
-            server.put("enable", true).put("host", "127.0.0.1").put("token", secret)
+            // Upgrade migration only fills missing/blank fields; existing user values are preserved.
+            if (!server.has("enable") || server.isNull("enable")) server.put("enable", true)
+            if (server.optString("host").isBlank()) server.put("host", "127.0.0.1")
+            if (server.optString("token").isBlank()) server.put("token", secret)
         }
         network.put("websocketServers", JSONArray(servers))
         val clients = network.array("websocketClients")
@@ -412,7 +484,9 @@ class NapCatRepository(private val context: Context) {
                 .put("reportSelfMessage", false).put("token", secret).put("reconnectInterval", 5000)
                 .put("heartInterval", 30000).put("debug", false)
         } else {
-            client.put("enable", true).put("url", "ws://127.0.0.1:$ASTRBOT_REVERSE_PORT/ws").put("token", secret)
+            if (!client.has("enable") || client.isNull("enable")) client.put("enable", true)
+            if (client.optString("url").isBlank()) client.put("url", "ws://127.0.0.1:$ASTRBOT_REVERSE_PORT/ws")
+            if (client.optString("token").isBlank()) client.put("token", secret)
         }
         network.put("websocketClients", JSONArray(clients))
     }
@@ -516,6 +590,72 @@ class NapCatRepository(private val context: Context) {
             .maxByOrNull { it.lastModified() }
             ?.let { ONE_BOT_ACCOUNT.matchEntire(it.name)?.groupValues?.get(1) }
     }.getOrNull()
+
+    /** Reads friend and group lists over the existing authenticated OneBot WebSocket. */
+    suspend fun contacts(): Result<List<NapCatContact>> = runCatching {
+        withTimeoutOrNull(6_000) {
+            suspendCancellableCoroutine<List<NapCatContact>> { continuation ->
+                val secret = runCatching { token() }.getOrNull()
+                val url = if (secret.isNullOrBlank()) "ws://127.0.0.1:$ONEBOT_PORT/"
+                else "ws://127.0.0.1:$ONEBOT_PORT/?access_token=$secret"
+                val request = Request.Builder().url(url).apply {
+                    if (!secret.isNullOrBlank()) header("Authorization", "Bearer $secret")
+                }.build()
+                var friends: List<NapCatContact>? = null
+                val socket = wsClient.newWebSocket(request, object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send("{\"action\":\"get_friend_list\",\"params\":{},\"echo\":\"friend-list\"}")
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val value = runCatching { JSONObject(text) }.getOrNull() ?: return
+                        val echo = value.optString("echo")
+                        if (echo != "friend-list" && echo != "group-list") return
+                        if (value.optString("status") != "ok") {
+                            if (continuation.isActive) continuation.resumeWithException(IllegalStateException("NapCat 返回错误"))
+                            webSocket.close(1000, null)
+                            return
+                        }
+                        val parsed = parseContacts(value.optJSONArray("data") ?: JSONArray(), group = echo == "group-list")
+                        if (echo == "friend-list") {
+                            friends = parsed
+                            webSocket.send("{\"action\":\"get_group_list\",\"params\":{},\"echo\":\"group-list\"}")
+                        } else {
+                            val result = (friends ?: emptyList()) + parsed
+                            if (continuation.isActive) {
+                                if (friends == null) continuation.resumeWithException(IllegalStateException("NapCat 好友列表缺失"))
+                                else continuation.resume(result)
+                            }
+                            webSocket.close(1000, null)
+                        }
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        if (continuation.isActive) continuation.resumeWithException(IllegalStateException("无法连接 NapCat OneBot"))
+                    }
+
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        if (continuation.isActive) continuation.resumeWithException(IllegalStateException("NapCat 提前断开连接"))
+                    }
+                })
+                continuation.invokeOnCancellation { socket.cancel() }
+            }
+        } ?: error("获取 NapCat 好友/群列表超时")
+    }
+
+    private fun parseContacts(array: JSONArray, group: Boolean): List<NapCatContact> {
+        val result = ArrayList<NapCatContact>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val rawId = if (group) (item.opt("group_id") ?: item.opt("group_id")) else (item.opt("user_id") ?: item.opt("uin"))
+            val id = rawId?.toString()?.trim()?.takeIf { it.matches(Regex("[0-9]{1,20}")) } ?: continue
+            val name = if (group) item.optString("group_name")
+            else item.optString("remark").ifBlank { item.optString("nickname") }
+            result += NapCatContact(id, name.trim().take(255), group)
+        }
+        return result
+    }
 
     /** Three-state WS login probe: only a well-formed negative response is LOGGED_OUT; all transport issues are UNKNOWN. */
     private suspend fun onlineAccountDetailed(): LoginProbeResolution {
@@ -688,7 +828,7 @@ class NapCatRepository(private val context: Context) {
         DurableFiles.delete(program)
         listOf("program.pending", "program.previous").forEach { DurableFiles.delete(File(directory, it)) }
         DurableFiles.delete(marker)
-        uinFile.delete()
+        // Preserve qq-number, qq-home and onebot-token: reinstalling/updating must not force QQ re-login.
         stagedPackage.delete()
     }
 

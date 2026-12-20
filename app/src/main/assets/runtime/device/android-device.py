@@ -3,6 +3,7 @@
 import argparse
 import base64
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -11,6 +12,13 @@ import sys
 
 def main():
     parser = argparse.ArgumentParser(description='Android state, screen and input. Enable Device access in App permissions first.')
+    # AI-side refusal flag: AstrBot and every child process it launches inherit these variables.
+    # Only a user manually operating this App's terminal may use the device bridge, even when
+    # Android device access is enabled in App settings.
+    if os.environ.get('ASTRBOT_MANAGER_OWNED_SERVICE') == '1' or \
+            os.environ.get('ASTRBOT_MANAGER_AI_DENY_DEVICE') == '1':
+        parser.exit(1, 'Refused: AI/AstrBot may not use the Android device bridge. '
+                       'Run android-device manually in the App terminal instead.\n')
     commands = parser.add_subparsers(dest='operation', required=True)
     for name in ('info', 'app-status', 'tree'):
         commands.add_parser(name)

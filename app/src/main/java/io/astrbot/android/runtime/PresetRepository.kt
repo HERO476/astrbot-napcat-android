@@ -22,9 +22,10 @@ data class PresetReport(
     val plugins: String = "skipped",
     val templates: String = "skipped",
     val friendDefaults: String = "skipped",
+    val security: String = "skipped",
     val detail: String? = null,
 ) {
-    val summary: String get() = "providers=$providers plugins=$plugins templates=$templates friend=$friendDefaults"
+    val summary: String get() = "providers=$providers plugins=$plugins templates=$templates friend=$friendDefaults security=$security"
 }
 
 /** One bundled plugin: guest directory, asset directory and the files copied on install. */
@@ -47,6 +48,12 @@ class PresetRepository(private val context: Context) {
         BundledPlugin("astrbot_plugin_auto_friend_request",
             "runtime/presets/plugins/astrbot_plugin_auto_friend_request",
             listOf("main.py", "metadata.yaml", "_conf_schema.json")),
+        BundledPlugin("astrbot_plugin_group_participation",
+            "runtime/presets/plugins/astrbot_plugin_group_participation",
+            listOf("main.py", "metadata.yaml")),
+        BundledPlugin("astrbot_plugin_ai_safety_guard",
+            "runtime/presets/plugins/astrbot_plugin_ai_safety_guard",
+            listOf("main.py", "metadata.yaml")),
     )
 
     /** Reason of the last template verification failure, for logs and the marker file. */
@@ -89,23 +96,30 @@ class PresetRepository(private val context: Context) {
         val pluginsState = runCatching { installPlugins() }.getOrElse { failure(it) }
         val friendDefaults = if (astrBotRunning) "deferred:astrbot-running" else
             runCatching { ensureFriendDefaults() }.getOrElse { failure(it) }
+        val security = if (astrBotRunning) "deferred:astrbot-running" else runCatching {
+            AiSecurityRepository(context).applyStartupPolicy()
+            "applied"
+        }.getOrElse { failure(it) }
         var templates = runCatching { patchTemplates(previous, state) }.getOrElse { failure(it) }
         if (templates == "applied" && previous.optString("templates") in setOf("applied", "applied-unverified")) {
             templates = "reapplied"
         }
         if (templates == "applied" || templates == "reapplied") state.put("patchAttempts", 0)
-        val report = PresetReport(providers, pluginsState, templates, friendDefaults, lastDetail)
+        val report = PresetReport(providers = providers, plugins = pluginsState, templates = templates,
+            friendDefaults = friendDefaults, security = security, detail = lastDetail)
         state.put("schemaVersion", 2)
             .put("providers", providers)
             .put("plugins", pluginsState)
             .put("templates", templates)
             .put("friendDefaults", friendDefaults)
+            .put("security", security)
             .put("summary", report.summary)
         lastDetail?.let { state.put("detail", it) } ?: state.remove("detail")
         saveMarker(state)
         val changed = report.summary != previous.optString("summary")
         val bad = providers.startsWith("failed") || pluginsState.startsWith("failed") ||
-            friendDefaults.startsWith("failed") || templates.startsWith("failed") || templates == "rolled-back"
+            friendDefaults.startsWith("failed") || security.startsWith("failed") ||
+            templates.startsWith("failed") || templates == "rolled-back"
         if (changed || bad) {
             RuntimeStore.log(context, LogCategory.ASTRBOT).append("[presets] ${report.summary}${lastDetail?.let { " ($it)" } ?: ""}")
         }

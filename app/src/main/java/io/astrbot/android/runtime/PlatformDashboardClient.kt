@@ -2,6 +2,7 @@ package io.astrbot.android.runtime
 
 import io.astrbot.android.AppText
 import io.astrbot.android.R
+import io.astrbot.android.core.SecretRedactor
 import io.astrbot.android.core.ServiceId
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
@@ -126,14 +127,35 @@ internal class PlatformDashboardClient(
         request("/api/config/platform/delete", JSONObject().put("id", id))
     }
 
-    private suspend fun request(path: String, payload: JSONObject? = null, login: Boolean = false, sessionSecret: String? = null): JSONObject {
+    /** Generic authenticated API helpers used by the chat settings page. */
+    suspend fun apiGet(path: String, query: Map<String, String> = emptyMap()): JSONObject {
+        val suffix = if (query.isEmpty()) "" else "?" + query.entries.joinToString("&") { (key, value) ->
+            java.net.URLEncoder.encode(key, "UTF-8") + "=" + java.net.URLEncoder.encode(value, "UTF-8")
+        }
+        return request(path + suffix, null, exposeError = true)
+    }
+
+    suspend fun apiSend(method: String, path: String, payload: JSONObject): JSONObject =
+        request(path, payload, exposeError = true, method = method.uppercase())
+
+    suspend fun apiDelete(path: String, query: Map<String, String> = emptyMap()): JSONObject {
+        val suffix = if (query.isEmpty()) "" else "?" + query.entries.joinToString("&") { (key, value) ->
+            java.net.URLEncoder.encode(key, "UTF-8") + "=" + java.net.URLEncoder.encode(value, "UTF-8")
+        }
+        return request(path + suffix, null, exposeError = true, method = "DELETE")
+    }
+
+    private suspend fun request(path: String, payload: JSONObject? = null, login: Boolean = false,
+        sessionSecret: String? = null, exposeError: Boolean = false, method: String? = null): JSONObject {
         check(isCurrent()) { AppText.get(R.string.platform_service_required) }
         val registration = path.startsWith("/api/platform/registration/")
         val saving = path in setOf("/api/config/platform/new", "/api/config/platform/update")
         val builder = Request.Builder().url(origin + path)
         sessionSecret?.let { builder.header("X-AstrBot-Desktop-Session", it) }
         if (!login) builder.header("Authorization", "Bearer ${token ?: error(AppText.get(R.string.platform_login_required))}")
-        if (payload != null) builder.post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        if (payload != null) builder.method(method ?: "POST",
+            payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        else if (method != null && method != "GET") builder.method(method, ByteArray(0).toRequestBody("application/json; charset=utf-8".toMediaType()))
         val call = http.newCall(builder.build())
         return suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
@@ -153,7 +175,7 @@ internal class PlatformDashboardClient(
                         val json = runCatching { JSONObject(source.readUtf8()) }.getOrNull()
                         if (!it.isSuccessful || json?.optString("status") != "ok") {
                             // Record response metadata only; upstream error bodies can contain credentials.
-                            android.util.Log.w("PlatformDashboard", "request failed path=$path http=${it.code} json=${json != null}")
+                            android.util.Log.w("PlatformDashboard", "request failed path=${path.substringBefore('?')} http=${it.code} json=${json != null}")
                         }
                         if (it.code == 401) {
                             token = null
@@ -163,7 +185,11 @@ internal class PlatformDashboardClient(
                         }
                         check(it.code !in setOf(404, 405)) { AppText.get(R.string.platform_api_unsupported) }
                         check(it.isSuccessful && json?.optString("status") == "ok") {
-                            AppText.get(if (registration) R.string.platform_registration_failed
+                            val serverMessage = if (exposeError) {
+                                SecretRedactor.redact(json?.optString("message").orEmpty()).trim().take(200)
+                            } else ""
+                            if (exposeError && serverMessage.isNotBlank()) serverMessage else AppText.get(
+                                if (registration) R.string.platform_registration_failed
                                 else if (sessionSecret != null) R.string.platform_session_restart
                                 else if (login) R.string.platform_login_failed
                                 else if (saving) R.string.platform_save_failed

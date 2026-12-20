@@ -72,7 +72,7 @@ internal fun toast(context: Context, message: String) {
 }
 
 @Composable
-private fun TouchTextButton(
+internal fun TouchTextButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
@@ -590,6 +590,7 @@ internal fun QqScreen(
     onTakeover: () -> Unit,
     onMessage: (String) -> Unit,
     onQueued: (String?) -> Unit,
+    onNavigate: (CompanionScreen) -> Unit = {},
 ) {
     val expanded = layout == CompanionWidthClass.EXPANDED
     val repo = remember { NapCatRepository(context) }
@@ -729,6 +730,8 @@ internal fun QqScreen(
                 }
             }
             ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = true)
+            ManagerActionButton("聊天设置（私聊 / 群聊）", { onNavigate(CompanionScreen.CHAT_SETTINGS) },
+                Modifier.fillMaxWidth(), ActionTone.ACCENT, enabled = true)
             Text("首次使用会先准备内置运行环境，再自动下载并校验 Linux QQ、释放 NapCat、写入 OneBot 配置并启动桌面二维码；失败可重试或手动选择本地 deb。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1514,6 +1517,7 @@ internal fun SettingsScreen(
                 when (active) {
                     "通用" -> GeneralSettings(context)
                     "运行" -> RuntimeSettings(context, manager, onMessage)
+                    "AI安全" -> AiSecuritySettings(context, onMessage)
                     "数据" -> DataSettings(context, manager, onMessage)
                     "关于/许可证" -> AboutSettings(context)
                     else -> ManagerSection("设置") { Text("请选择左侧设置分组。") }
@@ -1526,6 +1530,7 @@ internal fun SettingsScreen(
         when (section) {
             "通用" -> GeneralSettings(context)
             "运行" -> RuntimeSettings(context, manager, onMessage)
+            "AI安全" -> AiSecuritySettings(context, onMessage)
             "数据" -> DataSettings(context, manager, onMessage)
             "关于/许可证" -> AboutSettings(context)
             else -> Unit
@@ -1562,6 +1567,7 @@ private fun SettingsMenuList(
         SettingsMenuRow("人格", R.drawable.ic_persona, "默认：${persona.defaultId ?: "可爱"} · 预置 ${persona.presets.size.ifZero(22)} 个", active) {
             onNavigate(CompanionScreen.PERSONA)
         }
+        SettingsMenuRow("AI安全", R.drawable.ic_ai, "AI 思考强度（默认高）与默认拒绝安全策略", active) { onSection("AI安全") }
         SettingsMenuRow("权限", R.drawable.ic_notification,
             "通知${if (notificationOk) "已授权" else "未授权"} · 电池优化${if (batteryOk) "已忽略" else "未忽略"}", active) {
             onNavigate(CompanionScreen.PERMISSIONS)

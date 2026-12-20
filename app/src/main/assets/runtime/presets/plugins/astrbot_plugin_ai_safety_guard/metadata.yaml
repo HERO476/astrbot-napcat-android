@@ -1,0 +1,6 @@
+name: astrbot_plugin_ai_safety_guard
+display_name: AI 安全工具白名单
+author: astrbot_android_manager
+desc: 默认拒绝危险工具：仅保留联网搜索与知识库读取，移除命令/代码执行、文件写入、设备控制、安装与主动消息工具。
+version: 1.0.0
+astrbot_version: '>=4.29.1,<4.30'
