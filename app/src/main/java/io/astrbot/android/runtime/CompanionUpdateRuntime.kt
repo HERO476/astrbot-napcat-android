@@ -46,6 +46,10 @@ object CompanionUpdateRuntime {
     private const val KEY_LATEST_NAME = "result_latest_name"
     private const val KEY_NOTES = "result_notes"
     private const val KEY_RELEASE_URL = "result_release_url"
+    private const val KEY_DOWNLOAD_URL = "result_download_url"
+    private const val KEY_DOWNLOAD_NAME = "result_download_name"
+    private const val KEY_DOWNLOAD_SIZE = "result_download_size"
+    private const val KEY_SHA256 = "result_expected_sha256"
     private const val KEY_HTTP_CODE = "result_http_code"
     private const val KEY_RATE_LIMITED = "result_rate_limited"
 
@@ -150,6 +154,10 @@ object CompanionUpdateRuntime {
             .putString(KEY_LATEST_NAME, stored.latestName)
             .putString(KEY_NOTES, stored.notes)
             .putString(KEY_RELEASE_URL, stored.releaseUrl)
+            .putString(KEY_DOWNLOAD_URL, stored.downloadUrl)
+            .putString(KEY_DOWNLOAD_NAME, stored.downloadName)
+            .putLong(KEY_DOWNLOAD_SIZE, stored.downloadSize)
+            .putString(KEY_SHA256, stored.expectedSha256)
             .putInt(KEY_HTTP_CODE, stored.httpCode ?: -1)
             .putBoolean(KEY_RATE_LIMITED, stored.rateLimited)
             .apply()
@@ -189,17 +197,25 @@ object CompanionUpdateRuntime {
                     .putBoolean(KEY_HAS_UPDATE, record.hasUpdate)
                 if (record.notes == null) editor.remove(KEY_NOTES) else editor.putString(KEY_NOTES, record.notes)
                 if (record.releaseUrl.isBlank()) editor.remove(KEY_RELEASE_URL) else editor.putString(KEY_RELEASE_URL, record.releaseUrl)
+                if (!record.hasUpdate) {
+                    editor.remove(KEY_DOWNLOAD_URL).remove(KEY_DOWNLOAD_NAME).remove(KEY_DOWNLOAD_SIZE).remove(KEY_SHA256)
+                }
                 editor.apply()
             }
             val http = p.getInt(KEY_HTTP_CODE, -1).takeIf { it > 0 }
+            val stillHasUpdate = record?.hasUpdate == true
             CompanionUpdateResult(
                 state = record?.state ?: stateValue,
                 message = record?.message ?: storedMessage,
-                hasUpdate = record?.hasUpdate == true,
+                hasUpdate = stillHasUpdate,
                 latestVersion = latestVersion,
                 latestName = p.getString(KEY_LATEST_NAME, null),
                 notes = record?.notes,
                 releaseUrl = record?.releaseUrl.orEmpty(),
+                downloadUrl = if (stillHasUpdate) p.getString(KEY_DOWNLOAD_URL, "").orEmpty() else "",
+                downloadName = if (stillHasUpdate) p.getString(KEY_DOWNLOAD_NAME, "").orEmpty() else "",
+                downloadSize = if (stillHasUpdate) p.getLong(KEY_DOWNLOAD_SIZE, 0L) else 0L,
+                expectedSha256 = if (stillHasUpdate) p.getString(KEY_SHA256, "").orEmpty() else "",
                 checkedAtMillis = lastChecked,
                 httpCode = http,
                 rateLimited = p.getBoolean(KEY_RATE_LIMITED, false),

@@ -10,6 +10,7 @@ class ManagerApplication : Application(), Application.ActivityLifecycleCallbacks
         super.onCreate()
         AppText.initialize(this)
         runCatching { io.astrbot.android.runtime.CompanionUpdateRuntime.initialize(this) }
+        runCatching { io.astrbot.android.runtime.CompanionApkUpdater.resume(this) }
         registerActivityLifecycleCallbacks(this)
     }
 

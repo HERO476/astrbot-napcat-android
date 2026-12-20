@@ -497,10 +497,10 @@ private fun HomeScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton(if (updateState.checking) "检查中…" else "检查更新", onCheckUpdate,
                     Modifier.weight(1f), ActionTone.PRIMARY, enabled = !updateState.checking && !manager.busy)
-                ManagerActionButton(if (updateState.hasUpdate) "打开发布页" else "打开发布页", onOpenRelease,
+                ManagerActionButton("获取新版本", onOpenRelease,
                     Modifier.weight(1f), if (updateState.hasUpdate) ActionTone.ACCENT else ActionTone.NEUTRAL)
             }
-            Text("自动更新检查默认每天一次（可在设置中关闭）；仅显示版本说明并打开发布页，不会静默下载或安装。",
+            Text("自动更新检查默认每天一次（可在设置中关闭）；发现新版本后可在更新页直接「立即更新」，下载与安装均需你确认，不会静默安装。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

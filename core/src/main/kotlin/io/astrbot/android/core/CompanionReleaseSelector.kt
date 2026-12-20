@@ -7,6 +7,7 @@ data class CompanionReleaseCandidate(
     val url: String = "",
     val prerelease: Boolean = false,
     val draft: Boolean = false,
+    val assets: List<CompanionReleaseAsset> = emptyList(),
 )
 
 /**

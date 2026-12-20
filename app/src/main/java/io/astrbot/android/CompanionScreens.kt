@@ -1802,10 +1802,39 @@ private fun AboutSettings(context: Context) {
 internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onMessage: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val state by CompanionUpdateRuntime.state.collectAsStateWithLifecycle()
+    val apkState by CompanionApkUpdater.state.collectAsStateWithLifecycle()
     var tokenConfigured by remember { mutableStateOf(repo.tokenConfigured()) }
     var showTokenDialog by rememberSaveable { mutableStateOf(false) }
     var tokenInput by rememberSaveable { mutableStateOf("") }
     val result = state.result
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        CompanionApkUpdater.onPermissionResult(context)
+    }
+    fun launchInstallPermission() {
+        runCatching { permissionLauncher.launch(CompanionApkUpdater.permissionSettingsIntent(context)) }
+            .onFailure {
+                val opened = runCatching {
+                    context.startActivity(CompanionApkUpdater.permissionSettingsIntent(context).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }.isSuccess
+                if (!opened) toast(context, "无法打开安装权限设置，请手动前往系统设置允许安装未知应用")
+            }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) CompanionApkUpdater.onResume(context)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    fun startApkUpdate(r: CompanionUpdateResult) {
+        val needsPermission = !permissionUnknownSources(context)
+        CompanionApkUpdater.requestUpdate(context, r)
+        if (needsPermission) launchInstallPermission()
+    }
+    fun openGithub(r: CompanionUpdateResult) {
+        if (!CompanionUpdateRuntime.openReleasePage(context, r.releaseUrl)) toast(context, "无法打开浏览器")
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
@@ -1842,10 +1871,10 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                     onMessage(checked.message)
                 }
             }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !state.checking)
-            ManagerActionButton("打开发布页", {
+            ManagerActionButton("获取新版本", {
                 if (!CompanionUpdateRuntime.openReleasePage(context, result?.releaseUrl)) toast(context, "无法打开浏览器")
             }, Modifier.fillMaxWidth(), if (result?.hasUpdate == true) ActionTone.ACCENT else ActionTone.NEUTRAL)
-            Text("手动检查始终可用；不会静默下载或安装更新，发现新版本后仅展示说明并打开发布页。",
+            Text("手动检查始终可用；发现新版本后可在下方结果卡片直接「立即更新」，也可点击「获取新版本」打开发布页手动下载。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         result?.let { r ->
@@ -1857,6 +1886,21 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                 }, r.state == "up_to_date" || r.state == "update_available")
                 r.latestVersion?.let { StatusLine("最新版本", versionLabel(it), null) }
                 r.latestName?.let { StatusLine("Release 名称", it, null) }
+                if (r.hasUpdate) {
+                    StatusLine(
+                        "更新包大小",
+                        when {
+                            r.downloadSize > 0L -> CompanionApkUpdater.formatBytes(r.downloadSize)
+                            r.downloadUrl.isNotBlank() -> "未知大小"
+                            else -> "未找到 arm64-v8a 安装包"
+                        },
+                        r.downloadUrl.isNotBlank(),
+                    )
+                    r.downloadName.takeIf { it.isNotBlank() }?.let { StatusLine("安装包文件", it, null) }
+                    r.expectedSha256.takeIf { it.isNotBlank() }?.let {
+                        StatusLine("SHA-256 校验", "已随 Release 提供（${it.take(12)}…）", true)
+                    }
+                }
                 r.checkedAtMillis.takeIf { it > 0L }?.let { StatusLine("结果时间", formatUpdateTime(it), null) }
                 if (r.rateLimited) StatusLine("限流", "GitHub API 已限流，请稍后重试或填写 Token 提高限额", false)
                 Text(r.message, style = MaterialTheme.typography.bodyMedium,
@@ -1869,7 +1913,73 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                     }
                 }
                 if (r.hasUpdate) {
-                    Text("点击上方「打开发布页」查看并手动下载新版本；应用不会假装可以静默安装。",
+                    val versionText = versionLabel(r.latestVersion)
+                    val activeState = apkState.takeIf { it.version == r.latestVersion.orEmpty().trim() } ?: ApkUpdateState()
+                    if (r.downloadUrl.isBlank()) {
+                        Text("该 Release 未找到 arm64-v8a APK 资产，请前往 GitHub 发布页手动下载。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        ManagerActionButton("前往 GitHub", { openGithub(r) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
+                    } else {
+                        when (activeState.phase) {
+                            ApkUpdatePhase.IDLE -> {
+                                ManagerActionButton("立即更新到 $versionText", { startApkUpdate(r) },
+                                    Modifier.fillMaxWidth(), ActionTone.PRIMARY)
+                            }
+                            ApkUpdatePhase.NEED_PERMISSION -> {
+                                Text(activeState.message.ifBlank { "需要允许「伴星」安装未知应用，授权后将开始下载。" },
+                                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                                ManagerActionButton("前往授权", { launchInstallPermission() },
+                                    Modifier.fillMaxWidth(), ActionTone.ACCENT)
+                            }
+                            ApkUpdatePhase.DOWNLOADING -> {
+                                val total = activeState.totalBytes.coerceAtLeast(r.downloadSize)
+                                val downloaded = activeState.bytesDownloaded.coerceAtLeast(0L)
+                                if (total > 0L) {
+                                    val fraction = (downloaded.toDouble() / total.toDouble()).coerceIn(0.0, 1.0).toFloat()
+                                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                                    val percent = ((downloaded * 100L) / total).coerceIn(0L, 100L)
+                                    Text("正在下载：${CompanionApkUpdater.formatBytes(downloaded)} / ${CompanionApkUpdater.formatBytes(total)}（$percent%）",
+                                        style = MaterialTheme.typography.bodySmall)
+                                } else {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    Text("正在下载：${CompanionApkUpdater.formatBytes(downloaded)}",
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    ManagerActionButton("取消下载", {
+                                        CompanionApkUpdater.cancelDownload(context)
+                                        onMessage("已取消下载")
+                                    }, Modifier.weight(1f), ActionTone.STOP)
+                                    ManagerActionButton("前往 GitHub", { openGithub(r) }, Modifier.weight(1f), ActionTone.NEUTRAL)
+                                }
+                            }
+                            ApkUpdatePhase.VERIFYING -> {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                                Text(activeState.message.ifBlank { "正在校验安装包…" },
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                            ApkUpdatePhase.READY -> {
+                                val sizeText = if (activeState.packageSize > 0L) "（${CompanionApkUpdater.formatBytes(activeState.packageSize)}）" else ""
+                                Text("安装包已通过包名、版本、签名校验$sizeText；点击「立即安装」后由系统安装器再次确认，不会静默安装。",
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    ManagerActionButton("立即安装", { CompanionApkUpdater.install(context) },
+                                        Modifier.weight(1f), ActionTone.PRIMARY)
+                                    ManagerActionButton("前往 GitHub", { openGithub(r) }, Modifier.weight(1f), ActionTone.NEUTRAL)
+                                }
+                            }
+                            ApkUpdatePhase.FAILED -> {
+                                Text(activeState.error.ifBlank { activeState.message.ifBlank { "更新失败" } },
+                                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    ManagerActionButton("重试下载", { startApkUpdate(r) },
+                                        Modifier.weight(1f), ActionTone.PRIMARY)
+                                    ManagerActionButton("前往 GitHub", { openGithub(r) }, Modifier.weight(1f), ActionTone.NEUTRAL)
+                                }
+                            }
+                        }
+                    }
+                    Text("更新包仅在点击「立即更新」后下载；安装前会校验包名、versionCode 与签名，必须由你确认后才会调起系统安装器，不会静默安装。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }

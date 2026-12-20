@@ -1,9 +1,12 @@
 package io.astrbot.android
 
+import io.astrbot.android.core.CompanionReleaseAsset
+import io.astrbot.android.core.CompanionReleaseAssetSelector
 import io.astrbot.android.core.CompanionReleaseCandidate
 import io.astrbot.android.core.CompanionReleasePager
 import io.astrbot.android.core.CompanionReleaseSelector
 import io.astrbot.android.core.CompanionVersion
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -11,6 +14,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.IOException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -84,6 +88,7 @@ internal class CompanionReleaseFetcher(
                             url = json.optString("html_url").ifBlank { releasePage },
                             prerelease = json.optBoolean("prerelease", false),
                             draft = json.optBoolean("draft", false),
+                            assets = parseAssets(json),
                         ),
                     )
                 }
@@ -107,6 +112,13 @@ internal class CompanionReleaseFetcher(
         val tag = best.tag
         val name = best.name.ifBlank { tag }
         val hasUpdate = CompanionVersion.isNewer(tag, currentVersion)
+        val selectedApk = if (hasUpdate) CompanionReleaseAssetSelector.selectArm64Apk(best.assets) else null
+        val checksumUrl = selectedApk?.checksumUrl.orEmpty()
+        val expectedSha256 = if (checksumUrl.isNotBlank()) {
+            fetchChecksum(checksumUrl, authToken, selectedApk?.name)
+        } else {
+            ""
+        }
         return CompanionUpdateResult(
             state = if (hasUpdate) "update_available" else "up_to_date",
             message = if (hasUpdate) "发现新版本 $tag" else "当前已是最新版本（${tag.ifBlank { currentVersion }}）",
@@ -115,9 +127,46 @@ internal class CompanionReleaseFetcher(
             latestName = name.takeIf { it.isNotBlank() },
             notes = best.notes,
             releaseUrl = best.url,
+            downloadUrl = selectedApk?.downloadUrl.orEmpty(),
+            downloadName = selectedApk?.name.orEmpty(),
+            downloadSize = selectedApk?.size ?: 0L,
+            expectedSha256 = expectedSha256,
             checkedAtMillis = now,
             httpCode = lastHttpCode,
         )
+    }
+
+    private fun parseAssets(json: JSONObject): List<CompanionReleaseAsset> {
+        val array = json.optJSONArray("assets") ?: return emptyList()
+        val result = ArrayList<CompanionReleaseAsset>(array.length())
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val name = item.optString("name").trim()
+            val url = item.optString("browser_download_url").trim()
+            if (name.isBlank() || url.isBlank()) continue
+            result.add(CompanionReleaseAsset(name = name, downloadUrl = url, size = item.optLong("size", 0L)))
+        }
+        return result
+    }
+
+    private suspend fun fetchChecksum(url: String, authToken: String?, apkName: String?): String {
+        if (!url.startsWith("https://") || url.length > 4096) return ""
+        return try {
+            val builder = Request.Builder().url(url).header("User-Agent", userAgent)
+            if (!authToken.isNullOrBlank()) builder.header("Authorization", "Bearer $authToken")
+            val response = executeCancellable(builder.build())
+            try {
+                if (!response.isSuccessful) return ""
+                val body = response.body?.string().orEmpty().take(64 * 1024)
+                CompanionReleaseAssetSelector.parseSha256Digest(body, apkName).orEmpty()
+            } finally {
+                response.close()
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     private suspend fun executeCancellable(request: Request): Response = suspendCancellableCoroutine { continuation ->

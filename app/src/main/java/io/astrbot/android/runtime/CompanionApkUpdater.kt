@@ -1,0 +1,877 @@
+package io.astrbot.android.runtime
+
+import android.app.ActivityManager
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import io.astrbot.android.BuildConfig
+import io.astrbot.android.CompanionUpdateResult
+import io.astrbot.android.core.CompanionVersion
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
+
+enum class ApkUpdatePhase { IDLE, NEED_PERMISSION, DOWNLOADING, VERIFYING, READY, FAILED }
+
+data class ApkUpdateState(
+    val phase: ApkUpdatePhase = ApkUpdatePhase.IDLE,
+    val version: String = "",
+    val message: String = "",
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = 0L,
+    val downloadId: Long = -1L,
+    val apkPath: String = "",
+    val error: String = "",
+    val expectedSha256: String = "",
+    val packageSize: Long = 0L,
+)
+
+private data class PendingApkUpdate(
+    val version: String,
+    val url: String,
+    val name: String,
+    val size: Long,
+    val sha256: String,
+    val downloadId: Long = -1L,
+    val apkPath: String = "",
+    val ready: Boolean = false,
+    val verifiedSize: Long = 0L,
+    val verifiedMtime: Long = 0L,
+    val verifiedSha: String = "",
+)
+
+private data class DownloadSnapshot(
+    val status: Int,
+    val bytes: Long,
+    val total: Long,
+    val reason: Int,
+    val localUri: String?,
+)
+
+/**
+ * In-app APK update flow: asks for unknown-source install permission, downloads via DownloadManager
+ * into the app's external files directory, verifies package/version/signature/checksum, then opens
+ * the system installer through FileProvider. Installation always needs explicit user confirmation.
+ *
+ * All entry points only capture the application context and schedule work on [Dispatchers.IO].
+ * Verification is single-flight and its result is cached (path + size + mtime + SHA) so the
+ * installer never hashes the whole APK on the main thread or a second time.
+ */
+object CompanionApkUpdater {
+    const val EXPECTED_PACKAGE = "io.github.hero476.astrbot"
+    private const val PREFS = "companion_apk_update"
+    private const val KEY_VERSION = "version"
+    private const val KEY_URL = "url"
+    private const val KEY_NAME = "name"
+    private const val KEY_SIZE = "size"
+    private const val KEY_SHA256 = "sha256"
+    private const val KEY_DOWNLOAD_ID = "download_id"
+    private const val KEY_APK_PATH = "apk_path"
+    private const val KEY_READY = "ready"
+    private const val KEY_VERIFIED_SIZE = "verified_size"
+    private const val KEY_VERIFIED_MTIME = "verified_mtime"
+    private const val KEY_VERIFIED_SHA = "verified_sha"
+    private const val MIN_FREE_SPACE = 64L * 1024 * 1024
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _state = MutableStateFlow(ApkUpdateState())
+    val state: StateFlow<ApkUpdateState> = _state.asStateFlow()
+    private val lock = Any()
+    private val downloadControl = Any()
+    private val receiverRegistered = AtomicBoolean(false)
+    private val verifying = AtomicBoolean(false)
+    private val installing = AtomicBoolean(false)
+    @Volatile private var appContext: Context? = null
+    @Volatile private var progressJob: Job? = null
+
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            val app = context?.applicationContext ?: appContext ?: return
+            val pendingResult = goAsync()
+            scope.launch(Dispatchers.IO) {
+                try {
+                    handleDownloadBroadcast(app, id)
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+        }
+    }
+
+    /** Restores pending download/verified APK state after process restart and registers the receiver. */
+    fun resume(context: Context) {
+        val app = context.applicationContext
+        synchronized(lock) { if (appContext == null) appContext = app }
+        scope.launch(Dispatchers.IO) {
+            registerReceiver(app)
+            resumeInternal(app)
+        }
+    }
+
+    /** Called when the user taps 「立即更新到 vX」 on a release result card. */
+    fun requestUpdate(context: Context, result: CompanionUpdateResult) {
+        val app = context.applicationContext
+        synchronized(lock) { if (appContext == null) appContext = app }
+        scope.launch(Dispatchers.IO) {
+            registerReceiver(app)
+            requestUpdateInternal(app, result)
+        }
+    }
+
+    /** Called after returning from the unknown-sources settings screen or on Activity resume. */
+    fun onPermissionResult(context: Context) {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            registerReceiver(app)
+            onPermissionResultInternal(app)
+        }
+    }
+
+    fun onResume(context: Context) {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            registerReceiver(app)
+            if (_state.value.phase == ApkUpdatePhase.NEED_PERMISSION) onPermissionResultInternal(app)
+            else resumeInternal(app)
+        }
+    }
+
+    fun permissionSettingsIntent(context: Context): Intent =
+        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.applicationContext.packageName}"))
+
+    fun cancelDownload(context: Context) {
+        val app = context.applicationContext
+        scope.launch(Dispatchers.IO) { cancelDownloadInternal(app) }
+    }
+
+    /** Opens the system installer; reuses cached verification instead of hashing the full APK again. */
+    fun install(context: Context) {
+        val app = context.applicationContext
+        if (!installing.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                installInternal(app)
+            } finally {
+                installing.set(false)
+            }
+        }
+    }
+
+    private fun resumeInternal(app: Context) {
+        val record = readRecord(app)
+        val current = _state.value
+        if (record == null) {
+            if (current.phase == ApkUpdatePhase.DOWNLOADING || current.phase == ApkUpdatePhase.VERIFYING) {
+                progressJob?.cancel()
+                _state.value = ApkUpdateState()
+            }
+            return
+        }
+        if (!CompanionVersion.isNewer(record.version, BuildConfig.VERSION_NAME)) {
+            // The installed App already caught up with this staged APK; remove it instead of reinstalling.
+            cleanupRecord(app, record)
+            progressJob?.cancel()
+            _state.value = ApkUpdateState()
+            return
+        }
+        if (record.ready) {
+            val file = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+            if (file != null && isVerifiedCacheValid(record, file)) {
+                publishReady(record, file)
+            } else {
+                fail(app, "已下载的安装包校验信息失效，请重新下载", record.version, record.sha256)
+            }
+            return
+        }
+        val apkFile = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+        when {
+            record.downloadId > 0L -> queryAndApply(app, record, allowAutoInstall = false)
+            apkFile != null && apkFile.isFile -> verifyDownloaded(app, record, allowAutoInstall = false)
+            record.url.isNotBlank() -> {
+                if (canRequestPackageInstalls(app)) startDownload(app, record)
+                else publishNeedPermission(record)
+            }
+            else -> cleanupRecord(app, record)
+        }
+    }
+
+    private fun requestUpdateInternal(app: Context, result: CompanionUpdateResult) {
+        val version = result.latestVersion.orEmpty().trim()
+        val url = result.downloadUrl.trim()
+        val name = result.downloadName.trim()
+        val sha256 = result.expectedSha256.trim().lowercase()
+        if (version.isBlank()) {
+            fail(app, "缺少新版本号，无法更新", "", "")
+            return
+        }
+        if (!url.startsWith("https://") || url.length > 4096 || !name.endsWith(".apk", ignoreCase = true)) {
+            fail(app, "该 Release 未提供可用的 arm64-v8a APK 下载地址，请前往 GitHub 手动下载", version, sha256)
+            return
+        }
+        val current = _state.value
+        if (current.version == version && current.phase == ApkUpdatePhase.DOWNLOADING) return
+        if (current.version == version && current.phase == ApkUpdatePhase.READY &&
+            current.apkPath.isNotBlank() && File(current.apkPath).isFile) return
+        val existing = readRecord(app)?.takeIf { it.version == version && it.url == url }
+        if (existing != null && existing.ready) {
+            val existingFile = existing.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+            if (existingFile != null && isVerifiedCacheValid(existing, existingFile)) {
+                publishReady(existing, existingFile)
+                return
+            }
+        }
+        val record = PendingApkUpdate(
+            version = version,
+            url = url,
+            name = safeFileName(name, version),
+            size = result.downloadSize.coerceAtLeast(0L),
+            sha256 = sha256,
+            downloadId = existing?.downloadId ?: -1L,
+            apkPath = existing?.apkPath.orEmpty(),
+            ready = false,
+        )
+        writeRecord(app, record)
+        if (!canRequestPackageInstalls(app)) {
+            publishNeedPermission(record)
+            return
+        }
+        when {
+            record.downloadId > 0L -> queryAndApply(app, record, allowAutoInstall = true)
+            record.apkPath.isNotBlank() && File(record.apkPath).isFile ->
+                verifyDownloaded(app, record, allowAutoInstall = true)
+            else -> startDownload(app, record)
+        }
+    }
+
+    private fun onPermissionResultInternal(app: Context) {
+        val record = readRecord(app)
+        val current = _state.value
+        val version = current.version.ifBlank { record?.version.orEmpty() }
+        if (!canRequestPackageInstalls(app)) {
+            if (current.phase == ApkUpdatePhase.NEED_PERMISSION || record != null) {
+                _state.value = ApkUpdateState(
+                    phase = ApkUpdatePhase.NEED_PERMISSION,
+                    version = version,
+                    message = "尚未允许「伴星」安装未知应用，请前往系统设置授权",
+                    totalBytes = record?.size ?: current.totalBytes,
+                    downloadId = record?.downloadId ?: current.downloadId,
+                    apkPath = record?.apkPath ?: current.apkPath,
+                    expectedSha256 = record?.sha256 ?: current.expectedSha256,
+                )
+            }
+            return
+        }
+        if (record == null) {
+            if (current.phase == ApkUpdatePhase.NEED_PERMISSION) {
+                _state.value = ApkUpdateState(
+                    phase = ApkUpdatePhase.IDLE,
+                    version = version,
+                    message = "已获得安装权限，请点击「立即更新」",
+                )
+            }
+            return
+        }
+        val apkFile = record.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+        if (record.ready && apkFile != null && isVerifiedCacheValid(record, apkFile)) {
+            publishReady(record, apkFile, "已获得安装权限，点击「立即安装」继续")
+            return
+        }
+        if (record.url.isNotBlank()) {
+            when {
+                record.downloadId > 0L -> queryAndApply(app, record, allowAutoInstall = true)
+                apkFile != null && apkFile.isFile -> verifyDownloaded(app, record, allowAutoInstall = true)
+                else -> startDownload(app, record)
+            }
+        }
+    }
+
+    private fun cancelDownloadInternal(app: Context) {
+        progressJob?.cancel()
+        val record = readRecord(app)
+        val id = _state.value.downloadId.takeIf { it > 0L } ?: record?.downloadId ?: -1L
+        removeDownloadTask(app, id)
+        val file = record?.apkPath?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: _state.value.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+        if (file != null) runCatching { if (file.exists()) file.delete() }
+        val version = _state.value.version.ifBlank { record?.version.orEmpty() }
+        val sha = record?.sha256 ?: _state.value.expectedSha256
+        clearRecord(app)
+        _state.value = ApkUpdateState(
+            phase = ApkUpdatePhase.FAILED,
+            version = version,
+            message = "已取消下载，可点击「重试下载」重新开始",
+            error = "已取消下载",
+            expectedSha256 = sha,
+        )
+    }
+
+    private fun installInternal(app: Context) {
+        val current = _state.value
+        if (current.phase == ApkUpdatePhase.VERIFYING || current.phase == ApkUpdatePhase.DOWNLOADING) return
+        val record = readRecord(app)
+        val path = current.apkPath.ifBlank { record?.apkPath.orEmpty() }
+        val version = current.version.ifBlank { record?.version.orEmpty() }
+        val expectedSha = current.expectedSha256.ifBlank { record?.sha256.orEmpty() }
+        val file = path.takeIf { it.isNotBlank() }?.let(::File)
+        if (file == null || !file.isFile || file.length() <= 0L) {
+            fail(app, "尚未下载安装包，请先点击「立即更新」", version, expectedSha)
+            return
+        }
+        if (!canRequestPackageInstalls(app)) {
+            progressJob?.cancel()
+            _state.value = ApkUpdateState(
+                phase = ApkUpdatePhase.NEED_PERMISSION,
+                version = version,
+                message = "需要允许「伴星」安装未知应用后才能继续安装",
+                totalBytes = file.length(),
+                downloadId = record?.downloadId ?: current.downloadId,
+                apkPath = file.absolutePath,
+                expectedSha256 = expectedSha,
+                packageSize = file.length(),
+            )
+            return
+        }
+        if (record != null && isVerifiedCacheValid(record, file)) {
+            // Cache hit: path + size + mtime (+ SHA) unchanged, skip full SHA-256 and archive parsing.
+            launchVerifiedInstaller(app, record, file)
+            return
+        }
+        _state.value = ApkUpdateState(
+            phase = ApkUpdatePhase.VERIFYING,
+            version = version,
+            message = "正在再次校验安装包…",
+            bytesDownloaded = file.length(),
+            totalBytes = file.length(),
+            downloadId = record?.downloadId ?: current.downloadId,
+            apkPath = file.absolutePath,
+            expectedSha256 = expectedSha,
+            packageSize = file.length(),
+        )
+        if (!verifying.compareAndSet(false, true)) return
+        try {
+            val pending = record?.copy(apkPath = file.absolutePath, sha256 = expectedSha, ready = false)
+                ?: PendingApkUpdate(
+                    version = version, url = "", name = file.name,
+                    size = file.length(), sha256 = expectedSha, apkPath = file.absolutePath,
+                )
+            val problem = verifyFile(app, pending, file)
+            if (problem != null) {
+                fail(app, problem, version, expectedSha, deleteFile = file)
+                return
+            }
+            val verified = markVerified(app, pending, file)
+            launchVerifiedInstaller(app, verified, file)
+        } finally {
+            verifying.set(false)
+        }
+    }
+
+    private fun registerReceiver(app: Context) {
+        if (!receiverRegistered.compareAndSet(false, true)) return
+        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
+        val registered = runCatching {
+            ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        }.isSuccess
+        if (!registered) {
+            val fallback = runCatching { app.registerReceiver(receiver, filter) }.isSuccess
+            if (!fallback) receiverRegistered.set(false)
+        }
+    }
+
+    private fun handleDownloadBroadcast(app: Context, id: Long) {
+        if (id <= 0L) return
+        val record = readRecord(app) ?: return
+        if (record.downloadId != id) return
+        queryAndApply(app, record, allowAutoInstall = isAppForeground(app))
+    }
+
+    private fun startDownload(app: Context, pending: PendingApkUpdate) {
+        synchronized(downloadControl) {
+            val currentRecord = readRecord(app)
+            if (currentRecord != null && currentRecord.version == pending.version && currentRecord.url == pending.url) {
+                if (currentRecord.ready) {
+                    val file = currentRecord.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+                    if (file != null && isVerifiedCacheValid(currentRecord, file)) publishReady(currentRecord, file)
+                    return
+                }
+                if (currentRecord.downloadId > 0L) {
+                    // Another entry point (broadcast/onResume/permission callback) already enqueued it.
+                    return
+                }
+            }
+            val manager = app.getSystemService(DownloadManager::class.java)
+            if (manager == null) {
+                fail(app, "系统下载服务不可用", pending.version, pending.sha256)
+                return
+            }
+            val dir = downloadDir(app)
+            if (!dir.exists() && !dir.mkdirs()) {
+                fail(app, "无法创建更新下载目录", pending.version, pending.sha256)
+                return
+            }
+            if (pending.size > 0L) {
+                val usable = runCatching { dir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+                if (usable in 1 until pending.size + MIN_FREE_SPACE) {
+                    fail(app, "存储空间不足，无法下载 ${formatBytes(pending.size)} 的更新包", pending.version, pending.sha256)
+                    return
+                }
+            }
+            val target = File(dir, pending.name)
+            if (target.exists()) runCatching { target.delete() }
+            removeDownloadTask(app, pending.downloadId)
+            val request = DownloadManager.Request(Uri.parse(pending.url))
+                .setTitle("伴星 v${pending.version}")
+                .setDescription("正在下载更新安装包")
+                .setMimeType("application/vnd.android.package-archive")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, pending.name)
+                .setAllowedOverMetered(true)
+                .setAllowedOverRoaming(false)
+            val id = runCatching { manager.enqueue(request) }.getOrElse { error ->
+                fail(app, "无法开始下载：${error.message ?: error.javaClass.simpleName}", pending.version, pending.sha256)
+                return
+            }
+            val updated = pending.copy(downloadId = id, apkPath = target.absolutePath, ready = false)
+            writeRecord(app, updated)
+            _state.value = ApkUpdateState(
+                phase = ApkUpdatePhase.DOWNLOADING,
+                version = updated.version,
+                message = "正在下载更新包…",
+                bytesDownloaded = 0L,
+                totalBytes = updated.size,
+                downloadId = id,
+                apkPath = updated.apkPath,
+                expectedSha256 = updated.sha256,
+                packageSize = updated.size,
+            )
+            pollProgress(app, updated)
+        }
+    }
+
+    private fun pollProgress(app: Context, pending: PendingApkUpdate) {
+        progressJob?.cancel()
+        val id = pending.downloadId
+        progressJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val snapshot = query(app, id)
+                if (snapshot == null) {
+                    handleFailure(app, pending, DownloadManager.ERROR_UNKNOWN)
+                    break
+                }
+                if (snapshot.status == DownloadManager.STATUS_SUCCESSFUL) {
+                    verifyDownloaded(app, pending, allowAutoInstall = isAppForeground(app))
+                    break
+                }
+                if (snapshot.status == DownloadManager.STATUS_FAILED) {
+                    handleFailure(app, pending, snapshot.reason)
+                    break
+                }
+                _state.update {
+                    if (it.downloadId == id) it.copy(
+                        phase = ApkUpdatePhase.DOWNLOADING,
+                        message = if (snapshot.status == DownloadManager.STATUS_PAUSED &&
+                            snapshot.reason == DownloadManager.PAUSED_QUEUED_FOR_WIFI) "等待 Wi-Fi 继续下载…" else "正在下载更新包…",
+                        bytesDownloaded = snapshot.bytes.coerceAtLeast(0L),
+                        totalBytes = if (snapshot.total > 0L) snapshot.total else pending.size,
+                    ) else it
+                }
+                delay(500)
+            }
+        }
+    }
+
+    private fun queryAndApply(app: Context, pending: PendingApkUpdate, allowAutoInstall: Boolean) {
+        val snapshot = query(app, pending.downloadId)
+        if (snapshot == null) {
+            val file = resolveDownloadedFile(app, pending)
+            if (file != null && file.isFile) {
+                verifyDownloaded(app, pending, allowAutoInstall)
+            } else {
+                fail(app, "下载记录已失效，请重试下载", pending.version, pending.sha256)
+            }
+            return
+        }
+        when (snapshot.status) {
+            DownloadManager.STATUS_SUCCESSFUL -> verifyDownloaded(app, pending, allowAutoInstall)
+            DownloadManager.STATUS_FAILED -> handleFailure(app, pending, snapshot.reason)
+            else -> {
+                _state.value = ApkUpdateState(
+                    phase = ApkUpdatePhase.DOWNLOADING,
+                    version = pending.version,
+                    message = if (snapshot.status == DownloadManager.STATUS_PAUSED &&
+                        snapshot.reason == DownloadManager.PAUSED_QUEUED_FOR_WIFI) "等待 Wi-Fi 继续下载…" else "正在下载更新包…",
+                    bytesDownloaded = snapshot.bytes.coerceAtLeast(0L),
+                    totalBytes = if (snapshot.total > 0L) snapshot.total else pending.size,
+                    downloadId = pending.downloadId,
+                    apkPath = pending.apkPath,
+                    expectedSha256 = pending.sha256,
+                    packageSize = pending.size,
+                )
+                pollProgress(app, pending)
+            }
+        }
+    }
+
+    private fun verifyDownloaded(app: Context, pending: PendingApkUpdate, allowAutoInstall: Boolean) {
+        // Single-flight: broadcast, polling loop and onResume share one verification.
+        if (!verifying.compareAndSet(false, true)) return
+        try {
+            _state.value = ApkUpdateState(
+                phase = ApkUpdatePhase.VERIFYING,
+                version = pending.version,
+                message = "下载完成，正在校验安装包…",
+                bytesDownloaded = pending.size,
+                totalBytes = pending.size,
+                downloadId = pending.downloadId,
+                apkPath = pending.apkPath,
+                expectedSha256 = pending.sha256,
+                packageSize = pending.size,
+            )
+            val file = resolveDownloadedFile(app, pending)
+            if (file == null || !file.isFile || file.length() <= 0L) {
+                fail(app, "未找到已下载的安装包，请重试下载", pending.version, pending.sha256)
+                return
+            }
+            val problem = verifyFile(app, pending, file)
+            if (problem != null) {
+                fail(app, problem, pending.version, pending.sha256, deleteFile = file)
+                return
+            }
+            val ready = markVerified(app, pending, file)
+            publishReady(ready, file, "下载完成并通过校验，点击「立即安装」继续")
+            if (allowAutoInstall) install(app)
+        } finally {
+            verifying.set(false)
+        }
+    }
+
+    private fun verifyFile(app: Context, pending: PendingApkUpdate, file: File): String? {
+        val length = file.length()
+        if (pending.size > 0L && length != pending.size) {
+            return "安装包大小与 Release 记录不一致（$length ≠ ${pending.size} 字节），请重试下载"
+        }
+        if (pending.sha256.isNotBlank() && !sha256File(file).equals(pending.sha256, ignoreCase = true)) {
+            return "安装包 SHA-256 校验失败，请重试下载"
+        }
+        return verifyApk(app, file)
+    }
+
+    private fun markVerified(app: Context, pending: PendingApkUpdate, file: File): PendingApkUpdate {
+        val verified = pending.copy(
+            apkPath = file.absolutePath,
+            ready = true,
+            verifiedSize = file.length(),
+            verifiedMtime = file.lastModified(),
+            verifiedSha = pending.sha256,
+        )
+        writeRecord(app, verified)
+        return verified
+    }
+
+    private fun isVerifiedCacheValid(record: PendingApkUpdate, file: File): Boolean {
+        if (!record.ready || !file.isFile) return false
+        if (record.apkPath.isBlank()) return false
+        if (File(record.apkPath).absolutePath != file.absolutePath) return false
+        if (record.verifiedSize <= 0L || record.verifiedSize != file.length()) return false
+        if (record.verifiedMtime <= 0L || record.verifiedMtime != file.lastModified()) return false
+        if (record.sha256.isNotBlank() && !record.verifiedSha.equals(record.sha256, ignoreCase = true)) return false
+        return true
+    }
+
+    private fun publishReady(record: PendingApkUpdate, file: File, message: String = "安装包已下载并通过校验，点击「立即安装」继续") {
+        _state.value = ApkUpdateState(
+            phase = ApkUpdatePhase.READY,
+            version = record.version,
+            message = message,
+            bytesDownloaded = file.length(),
+            totalBytes = file.length(),
+            downloadId = record.downloadId,
+            apkPath = file.absolutePath,
+            expectedSha256 = record.sha256,
+            packageSize = file.length(),
+        )
+    }
+
+    private fun publishNeedPermission(record: PendingApkUpdate, message: String = "需要允许「伴星」安装未知应用，授权后将开始下载") {
+        progressJob?.cancel()
+        _state.value = ApkUpdateState(
+            phase = ApkUpdatePhase.NEED_PERMISSION,
+            version = record.version,
+            message = message,
+            totalBytes = record.size,
+            downloadId = record.downloadId,
+            apkPath = record.apkPath,
+            expectedSha256 = record.sha256,
+        )
+    }
+
+    private fun launchVerifiedInstaller(app: Context, record: PendingApkUpdate, file: File) {
+        _state.value = ApkUpdateState(
+            phase = ApkUpdatePhase.READY,
+            version = record.version,
+            message = "已打开系统安装器，请按系统提示确认安装 ${record.version}",
+            bytesDownloaded = file.length(),
+            totalBytes = file.length(),
+            downloadId = record.downloadId,
+            apkPath = file.absolutePath,
+            expectedSha256 = record.sha256,
+            packageSize = file.length(),
+        )
+        Handler(Looper.getMainLooper()).post {
+            val opened = runCatching {
+                val uri = FileProvider.getUriForFile(app, "${app.packageName}.updates", file)
+                val intent = Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .apply { clipData = ClipData.newRawUri("伴星更新", uri) }
+                app.startActivity(intent)
+            }.isSuccess
+            if (!opened) {
+                _state.update {
+                    if (it.version == record.version) it.copy(
+                        phase = ApkUpdatePhase.FAILED,
+                        message = "无法打开系统安装器，请前往 GitHub 手动下载",
+                        error = "无法打开系统安装器，请前往 GitHub 手动下载",
+                    ) else it
+                }
+            }
+        }
+    }
+
+    private fun handleFailure(app: Context, pending: PendingApkUpdate, reason: Int) {
+        fail(app, downloadFailureMessage(reason), pending.version, pending.sha256)
+    }
+
+    private fun fail(app: Context, message: String, version: String, sha256: String, deleteFile: File? = null) {
+        progressJob?.cancel()
+        val record = readRecord(app)
+        val ids = listOfNotNull(
+            _state.value.downloadId.takeIf { it > 0L },
+            record?.downloadId?.takeIf { it > 0L },
+        ).distinct()
+        ids.forEach { removeDownloadTask(app, it) }
+        val file = deleteFile ?: record?.apkPath?.takeIf { it.isNotBlank() }?.let(::File)
+        if (file != null) runCatching { if (file.exists()) file.delete() }
+        clearRecord(app)
+        _state.value = ApkUpdateState(
+            phase = ApkUpdatePhase.FAILED,
+            version = version,
+            message = message,
+            error = message,
+            expectedSha256 = sha256,
+        )
+    }
+
+    private fun cleanupRecord(app: Context, record: PendingApkUpdate?) {
+        if (record != null) {
+            removeDownloadTask(app, record.downloadId)
+            record.apkPath.takeIf { it.isNotBlank() }?.let { path -> runCatching { File(path).delete() } }
+        }
+        clearRecord(app)
+    }
+
+    private fun removeDownloadTask(app: Context, id: Long) {
+        if (id <= 0L) return
+        runCatching { app.getSystemService(DownloadManager::class.java)?.remove(id) }
+    }
+
+    private fun verifyApk(app: Context, file: File): String? {
+        val manager = app.packageManager
+        val archive = runCatching { manager.getPackageArchiveInfo(file.absolutePath, signingFlags()) }.getOrNull()
+            ?: return "无法读取安装包信息，安装包可能已损坏"
+        if (archive.packageName != EXPECTED_PACKAGE || archive.packageName != app.packageName) {
+            return "安装包包名不匹配（${archive.packageName ?: "未知"}），已拒绝安装"
+        }
+        val installed = runCatching { manager.getPackageInfo(app.packageName, signingFlags()) }.getOrNull()
+            ?: return "无法读取当前应用签名信息"
+        val newCode = versionCodeOf(archive)
+        val currentCode = versionCodeOf(installed).takeIf { it > 0L } ?: BuildConfig.VERSION_CODE.toLong()
+        if (newCode <= currentCode) {
+            return "安装包版本（$newCode）不高于当前版本（$currentCode），已拒绝安装"
+        }
+        val archiveSigners = signersOf(archive)
+        val installedSigners = signersOf(installed)
+        if (Build.VERSION.SDK_INT >= 28) {
+            if (archiveSigners.isEmpty()) {
+                return "无法读取安装包签名信息，已拒绝安装"
+            }
+            if (installedSigners.isEmpty() || archiveSigners != installedSigners) {
+                return "安装包签名与当前应用不一致，已拒绝安装"
+            }
+        } else if (archiveSigners.isNotEmpty() && installedSigners.isNotEmpty() && archiveSigners != installedSigners) {
+            return "安装包签名与当前应用不一致，已拒绝安装"
+        }
+        // API 26-27: GET_SIGNATURES 可能读不到 v2/v3-only APK 的 signer，跳过手动签名比对，交由系统安装器校验。
+        return null
+    }
+
+    private fun resolveDownloadedFile(app: Context, pending: PendingApkUpdate): File? {
+        val direct = pending.apkPath.takeIf { it.isNotBlank() }?.let(::File)
+        if (direct != null && direct.isFile) return direct
+        val localUri = query(app, pending.downloadId)?.localUri
+        if (!localUri.isNullOrBlank()) {
+            val parsed = Uri.parse(localUri)
+            if (parsed.scheme == "file") {
+                val fromUri = parsed.path?.let(::File)
+                if (fromUri != null && fromUri.isFile) return fromUri
+            }
+        }
+        val fallback = File(downloadDir(app), pending.name)
+        return fallback.takeIf { it.isFile }
+    }
+
+    private fun query(app: Context, id: Long): DownloadSnapshot? {
+        if (id <= 0L) return null
+        val manager = app.getSystemService(DownloadManager::class.java) ?: return null
+        return runCatching {
+            manager.query(DownloadManager.Query().setFilterById(id)).use { cursor ->
+                if (!cursor.moveToFirst()) return null
+                DownloadSnapshot(
+                    status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
+                    bytes = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
+                    total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)),
+                    reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)),
+                    localUri = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI)),
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun downloadDir(app: Context): File =
+        app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(app.filesDir, "updates")
+
+    private fun canRequestPackageInstalls(app: Context): Boolean =
+        runCatching { app.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+
+    private fun isAppForeground(app: Context): Boolean {
+        if (AppVisibility.visible.value) return true
+        return runCatching {
+            val manager = app.getSystemService(ActivityManager::class.java) ?: return false
+            val info = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(info)
+            info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+        }.getOrDefault(false)
+    }
+
+    private fun downloadFailureMessage(reason: Int): String = when (reason) {
+        DownloadManager.ERROR_INSUFFICIENT_SPACE -> "下载失败：设备存储空间不足"
+        DownloadManager.ERROR_HTTP_DATA_ERROR -> "下载失败：网络传输中断或出错（HTTP 数据错误）"
+        DownloadManager.ERROR_FILE_ERROR -> "下载失败：无法写入下载文件"
+        DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "下载失败：重定向次数过多"
+        DownloadManager.ERROR_DEVICE_NOT_FOUND -> "下载失败：设备存储不可用"
+        DownloadManager.ERROR_CANNOT_RESUME -> "下载失败：无法继续上次下载，请重试"
+        DownloadManager.ERROR_FILE_ALREADY_EXISTS -> "下载失败：目标文件已存在"
+        DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "下载失败：服务器返回未处理的 HTTP 状态码"
+        else -> "下载失败（错误码 $reason），请检查网络后重试"
+    }
+
+    private fun signingFlags(): Int =
+        if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
+
+    @Suppress("DEPRECATION")
+    private fun signersOf(info: PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= 28) {
+            info.signingInfo?.apkContentsSigners ?: info.signingInfo?.signingCertificateHistory
+        } else {
+            info.signatures
+        }
+        return signatures?.map { UpdateTrust.sha256(it.toByteArray()) }?.toSet().orEmpty()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionCodeOf(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun safeFileName(raw: String, version: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\')
+        val safe = base.replace(Regex("[^A-Za-z0-9._+-]"), "_")
+        return if (safe.endsWith(".apk", ignoreCase = true) && safe.length > 4) safe
+        else "BanXing-${version.replace(Regex("[^A-Za-z0-9._+-]"), "_")}-arm64-v8a.apk"
+    }
+
+    fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return "未知大小"
+        val mib = bytes / (1024.0 * 1024.0)
+        return if (mib >= 1024.0) String.format(java.util.Locale.US, "%.2f GB", mib / 1024.0)
+        else String.format(java.util.Locale.US, "%.1f MB", mib)
+    }
+
+    private fun prefs(app: Context) = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun readRecord(app: Context): PendingApkUpdate? {
+        val p = prefs(app)
+        val version = p.getString(KEY_VERSION, null)?.takeIf { it.isNotBlank() } ?: return null
+        return PendingApkUpdate(
+            version = version,
+            url = p.getString(KEY_URL, "").orEmpty(),
+            name = p.getString(KEY_NAME, "").orEmpty(),
+            size = p.getLong(KEY_SIZE, 0L),
+            sha256 = p.getString(KEY_SHA256, "").orEmpty(),
+            downloadId = p.getLong(KEY_DOWNLOAD_ID, -1L),
+            apkPath = p.getString(KEY_APK_PATH, "").orEmpty(),
+            ready = p.getBoolean(KEY_READY, false),
+            verifiedSize = p.getLong(KEY_VERIFIED_SIZE, 0L),
+            verifiedMtime = p.getLong(KEY_VERIFIED_MTIME, 0L),
+            verifiedSha = p.getString(KEY_VERIFIED_SHA, "").orEmpty(),
+        )
+    }
+
+    private fun writeRecord(app: Context, record: PendingApkUpdate) {
+        prefs(app).edit()
+            .putString(KEY_VERSION, record.version)
+            .putString(KEY_URL, record.url)
+            .putString(KEY_NAME, record.name)
+            .putLong(KEY_SIZE, record.size)
+            .putString(KEY_SHA256, record.sha256)
+            .putLong(KEY_DOWNLOAD_ID, record.downloadId)
+            .putString(KEY_APK_PATH, record.apkPath)
+            .putBoolean(KEY_READY, record.ready)
+            .putLong(KEY_VERIFIED_SIZE, record.verifiedSize)
+            .putLong(KEY_VERIFIED_MTIME, record.verifiedMtime)
+            .putString(KEY_VERIFIED_SHA, record.verifiedSha)
+            .apply()
+    }
+
+    private fun clearRecord(app: Context) {
+        prefs(app).edit().clear().apply()
+    }
+}
