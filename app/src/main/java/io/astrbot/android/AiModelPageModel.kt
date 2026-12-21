@@ -1,6 +1,8 @@
 package io.astrbot.android
 
+import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToLong
 
 data class AiProviderGroup(
     val source: ProviderSourceItem,
@@ -16,6 +18,80 @@ data class ProviderCatalogEntry(
     val models: List<String>,
     val preset: Boolean,
 )
+
+data class AiHomeConnectivitySummary(
+    val text: String,
+    val good: Boolean,
+    val enabledCount: Int,
+    val successCount: Int,
+    val failedCount: Int,
+    val untestedCount: Int,
+)
+
+/**
+ * Home AI provider card connectivity summary:
+ * - only enabled models (enable=true) participate;
+ * - disabled models' historical results/errors never enter the summary;
+ * - all enabled models successful -> 连通成功 (with count/latency);
+ * - any enabled failure -> only enabled-model failure details;
+ * - no enabled models -> 未启用模型; enabled but untested -> 尚未测试.
+ */
+internal fun aiHomeConnectivitySummary(provider: ProviderSnapshot): AiHomeConnectivitySummary {
+    val enabled = provider.models.filter { it.enable }
+    if (enabled.isEmpty()) {
+        return AiHomeConnectivitySummary(
+            text = "未启用模型",
+            good = false,
+            enabledCount = 0,
+            successCount = 0,
+            failedCount = 0,
+            untestedCount = 0,
+        )
+    }
+    val entries = enabled.map { model -> model to provider.testResults[model.id] }
+    val successes = entries.filter { it.second?.ok == true }
+    val failures = entries.filter { it.second?.ok == false }
+    val untested = entries.filter { it.second == null }
+    if (failures.isNotEmpty()) {
+        val (model, result) = failures.first()
+        val label = model.model.ifBlank { model.id }
+        val detail = result!!.message.take(80)
+        val extra = if (failures.size > 1) " 等 ${failures.size} 项" else ""
+        return AiHomeConnectivitySummary(
+            text = "已启用模型连通失败：$label · $detail$extra",
+            good = false,
+            enabledCount = enabled.size,
+            successCount = successes.size,
+            failedCount = failures.size,
+            untestedCount = untested.size,
+        )
+    }
+    if (untested.isNotEmpty()) {
+        val text = if (successes.isNotEmpty()) {
+            "已连通 ${successes.size}/${enabled.size}，尚有 ${untested.size} 个未测试"
+        } else {
+            "尚未测试"
+        }
+        return AiHomeConnectivitySummary(
+            text = text,
+            good = false,
+            enabledCount = enabled.size,
+            successCount = successes.size,
+            failedCount = 0,
+            untestedCount = untested.size,
+        )
+    }
+    val latencies = successes.mapNotNull { it.second?.latencyMs }.filter { it >= 0L }
+    val avgLatency = if (latencies.isNotEmpty()) latencies.average().roundToLong() else null
+    return AiHomeConnectivitySummary(
+        text = "连通成功 · ${successes.size}/${enabled.size}" + (avgLatency?.let { " · $it ms" } ?: ""),
+        good = true,
+        enabledCount = enabled.size,
+        successCount = successes.size,
+        failedCount = 0,
+        untestedCount = 0,
+    )
+}
 
 /**
  * Main AI page only shows added/configured providers and models:
@@ -159,6 +235,48 @@ internal fun providerTypeLabel(type: String): String = when (type) {
 internal fun providerKeyFingerprint(key: String?): String =
     if (key.isNullOrBlank()) "none" else sha256Hex("key:$key")
 
+private val MODEL_EXTRA_SINGLE_FIELDS = setOf(
+    "enable",
+    "id",
+    "model",
+    "provider_source_id",
+    "provider",
+    "type",
+    "provider_type",
+    "api_base",
+    "timeout",
+    "proxy",
+    "custom_headers",
+    "key",
+)
+
+/** Normalizes model extra for fingerprinting: excludes enable and fields already single-listed. */
+internal fun normalizeModelExtra(extra: JSONObject?): String {
+    if (extra == null) return ""
+    val clean = JSONObject()
+    extra.keys().asSequence()
+        .filter { it !in MODEL_EXTRA_SINGLE_FIELDS }
+        .sorted()
+        .forEach { key ->
+            val value = extra.opt(key)
+            if (value != null && value != JSONObject.NULL) clean.put(key, canonicalJsonValue(value))
+        }
+    return clean.toString()
+}
+
+private fun canonicalJsonValue(value: Any?): Any? = when (value) {
+    is JSONObject -> JSONObject().apply {
+        value.keys().asSequence().sorted().forEach { key ->
+            val child = value.opt(key)
+            if (child != null && child != JSONObject.NULL) put(key, canonicalJsonValue(child))
+        }
+    }
+    is JSONArray -> JSONArray().apply {
+        for (index in 0 until value.length()) put(canonicalJsonValue(value.opt(index)))
+    }
+    else -> value
+}
+
 internal fun modelConfigFingerprint(
     model: ProviderModelItem,
     source: ProviderSourceItem?,
@@ -172,11 +290,11 @@ internal fun modelConfigFingerprint(
         source?.timeout?.toString().orEmpty(),
         source?.proxy.orEmpty(),
         source?.extra?.optString("provider_type").orEmpty(),
-        source?.extra?.optJSONObject("custom_headers")?.toString().orEmpty(),
+        source?.extra?.optJSONObject("custom_headers")?.let { canonicalJsonValue(it).toString() }.orEmpty(),
         model.id,
         model.model,
         model.sourceId,
-        model.extra.toString(),
+        normalizeModelExtra(model.extra),
         keyFingerprint,
     ).joinToString("|"),
 )

@@ -368,6 +368,7 @@ private fun HomeScreen(
     val enabledModels = provider.models.count { it.enable }
     val totalModels = provider.models.size.ifZero(13)
     val keyCount = provider.sources.count { it.id in provider.keyConfigured }
+    val connectivitySummary = aiHomeConnectivitySummary(provider)
 
     val runtimeCard: @Composable () -> Unit = {
         ManagerSection("运行环境") {
@@ -455,12 +456,7 @@ private fun HomeScreen(
         ManagerSection("AI 提供商") {
             StatusLine("模型", "已启用 $enabledModels / $totalModels", enabledModels > 0)
             StatusLine("预置来源", "${provider.sources.size.ifZero(4)} 个 · 已配置密钥 $keyCount 个", keyCount > 0)
-            val lastTest = provider.testResults.values.lastOrNull()
-            StatusLine("连通测试", when {
-                lastTest == null -> "尚未测试"
-                lastTest.ok -> lastTest.message
-                else -> lastTest.message
-            }, lastTest?.ok == true)
+            StatusLine("连通测试", connectivitySummary.text, connectivitySummary.good)
             ManagerActionButton("管理 AI 接入", { onNavigate(CompanionScreen.AI) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
         }
     }
