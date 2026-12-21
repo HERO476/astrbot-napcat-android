@@ -29,9 +29,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.ServiceId
+import io.astrbot.android.core.UpdateEntryAction
+import io.astrbot.android.core.UpdateEntryPolicy
 import io.astrbot.android.core.decideTakeover
 import io.astrbot.android.core.isNapCatRelatedFailure
 import io.astrbot.android.runtime.BackgroundRecovery
+import io.astrbot.android.runtime.CompanionApkUpdater
 import io.astrbot.android.runtime.CompanionUpdateRuntime
 import io.astrbot.android.runtime.CompanionUpdateUiState
 import io.astrbot.android.runtime.DesktopStore
@@ -154,6 +157,24 @@ private fun CompanionRoot(activity: MainActivity) {
         if (queuedRequest == null) queuedNext = null
     }
 
+    fun requestLatestUpdate() {
+        val r = updateState.result
+        val decision = UpdateEntryPolicy.decide(
+            hasResult = r != null,
+            hasUpdate = r?.hasUpdate == true,
+            state = r?.state.orEmpty(),
+            downloadUrl = r?.downloadUrl.orEmpty(),
+            checking = updateState.checking,
+        )
+        if (decision.action == UpdateEntryAction.DIRECT_DOWNLOAD && r != null) {
+            CompanionApkUpdater.requestUpdate(context, r)
+            settingsSection = null
+            screen = CompanionScreen.UPDATE
+        } else {
+            message = decision.message
+        }
+    }
+
     BackHandler(enabled = screen != CompanionScreen.HOME || settingsSection != null) {
         if (settingsSection != null) settingsSection = null else screen = CompanionScreen.HOME
     }
@@ -196,7 +217,7 @@ private fun CompanionRoot(activity: MainActivity) {
                             shape = RoundedCornerShape(8.dp),
                             color = if (updateState.hasUpdate) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.primaryContainer,
                             modifier = Modifier.clickable(enabled = updateState.hasUpdate) {
-                                if (!CompanionUpdateRuntime.openReleasePage(context)) message = "无法打开浏览器"
+                                requestLatestUpdate()
                             },
                         ) {
                             Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
@@ -289,8 +310,9 @@ private fun CompanionRoot(activity: MainActivity) {
                                         message = result.message
                                     }
                                 },
+                                onGetUpdate = { requestLatestUpdate() },
                                 onOpenRelease = {
-                                    if (!CompanionUpdateRuntime.openReleasePage(context)) message = "无法打开浏览器"
+                                    if (!CompanionUpdateRuntime.openReleasePage(context, updateState.result?.releaseUrl)) message = "无法打开浏览器"
                                 },
                             )
                             CompanionScreen.AI -> AiScreen(context, providerRepo, providerState, layout = widthClass, onMessage = { message = it })
@@ -349,6 +371,7 @@ private fun HomeScreen(
     onTakeover: () -> Unit,
     onOpenQr: () -> Unit,
     onCheckUpdate: () -> Unit,
+    onGetUpdate: () -> Unit,
     onOpenRelease: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -502,10 +525,16 @@ private fun HomeScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton(if (updateState.checking) "检查中…" else "检查更新", onCheckUpdate,
                     Modifier.weight(1f), ActionTone.PRIMARY, enabled = !updateState.checking && !manager.busy)
-                ManagerActionButton("获取新版本", onOpenRelease,
-                    Modifier.weight(1f), if (updateState.hasUpdate) ActionTone.ACCENT else ActionTone.NEUTRAL)
+                ManagerActionButton(
+                    if (updateState.hasUpdate && updateState.result?.downloadUrl?.isNotBlank() == true) {
+                        "下载并更新到 ${versionLabel(updateState.result?.latestVersion)}"
+                    } else "获取新版本",
+                    onGetUpdate,
+                    Modifier.weight(1f), if (updateState.hasUpdate) ActionTone.ACCENT else ActionTone.NEUTRAL,
+                )
             }
-            Text("自动更新检查默认每天一次（可在设置中关闭）；发现新版本后可在更新页直接「立即更新」，下载与安装均需你确认，不会静默安装。",
+            TouchTextButton(onClick = onOpenRelease) { Text("前往 GitHub") }
+            Text("自动更新检查默认每天一次（可在设置中关闭）；点击「获取新版本」直接在当前应用内下载并校验更新包，未知来源授权、下载进度与安装确认均复用现有更新流程，不会静默安装。仅当 Release 无可用 APK 或下载失败时，才使用「前往 GitHub」手动下载。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

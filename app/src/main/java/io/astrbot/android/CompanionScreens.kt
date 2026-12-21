@@ -41,6 +41,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import io.astrbot.android.core.ApkUpdateUiPolicy
 import io.astrbot.android.core.PermissionFallbackPolicy
+import io.astrbot.android.core.UpdateEntryAction
+import io.astrbot.android.core.UpdateEntryPolicy
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.UpdateDownloadBackgroundPolicy
 import io.astrbot.android.core.ServiceId
@@ -2188,8 +2190,24 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
     fun startApkUpdate(r: CompanionUpdateResult) {
         CompanionApkUpdater.requestUpdate(context, r)
     }
-    fun openGithub(r: CompanionUpdateResult) {
-        if (!CompanionUpdateRuntime.openReleasePage(context, r.releaseUrl)) toast(context, "无法打开浏览器")
+    fun openGithub(r: CompanionUpdateResult?) {
+        if (!CompanionUpdateRuntime.openReleasePage(context, r?.releaseUrl)) toast(context, "无法打开浏览器")
+    }
+    fun getNewVersion() {
+        val r = result
+        val decision = UpdateEntryPolicy.decide(
+            hasResult = r != null,
+            hasUpdate = r?.hasUpdate == true,
+            state = r?.state.orEmpty(),
+            downloadUrl = r?.downloadUrl.orEmpty(),
+            checking = state.checking,
+        )
+        if (decision.action == UpdateEntryAction.DIRECT_DOWNLOAD && r != null) {
+            startApkUpdate(r)
+        } else {
+            toast(context, decision.message)
+            onMessage(decision.message)
+        }
     }
 
     Column(
@@ -2227,10 +2245,19 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                     onMessage(checked.message)
                 }
             }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !state.checking)
-            ManagerActionButton("获取新版本", {
-                if (!CompanionUpdateRuntime.openReleasePage(context, result?.releaseUrl)) toast(context, "无法打开浏览器")
-            }, Modifier.fillMaxWidth(), if (result?.hasUpdate == true) ActionTone.ACCENT else ActionTone.NEUTRAL)
-            Text("手动检查始终可用；发现新版本后可在下方结果卡片直接「立即更新」，也可点击「获取新版本」打开发布页手动下载。",
+            ManagerActionButton(
+                when {
+                    result?.hasUpdate == true && result?.downloadUrl?.isNotBlank() == true ->
+                        "下载并更新到 ${versionLabel(result?.latestVersion)}"
+                    result?.hasUpdate == true -> "获取新版本（暂无可用 APK）"
+                    else -> "获取新版本"
+                },
+                { getNewVersion() },
+                Modifier.fillMaxWidth(),
+                if (result?.hasUpdate == true) ActionTone.ACCENT else ActionTone.NEUTRAL,
+            )
+            TouchTextButton(onClick = { openGithub(result) }) { Text("前往 GitHub") }
+            Text("手动检查始终可用；点击「获取新版本」会直接在当前应用内下载并校验更新包（复用系统下载、进度与未知来源授权流程），仅当 Release 无可用 APK 或下载失败时才使用「前往 GitHub」手动下载。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         ManagerSection("下载加速") {
@@ -2389,7 +2416,7 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                             }
                         }
                     }
-                    Text("更新包仅在点击「立即更新」后下载；安装前会校验包名、versionCode 与签名，必须由你确认后才会调起系统安装器，不会静默安装。",
+                    Text("更新包仅在点击「下载并更新」或「立即更新」后下载；安装前会校验包名、versionCode 与签名，必须由你确认后才会调起系统安装器，不会静默安装。下载失败可重试，或使用「前往 GitHub」手动下载。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
