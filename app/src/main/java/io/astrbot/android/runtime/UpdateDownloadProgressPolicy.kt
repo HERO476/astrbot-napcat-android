@@ -6,7 +6,7 @@ internal data class DownloadTransferStatus(
     val text: String,
 )
 
-internal enum class DownloadStallAction { RETRY_DIRECT, FAIL }
+internal enum class DownloadStallAction { RETRY_DIRECT, SWITCH_SOURCE, FAIL }
 
 /**
  * Pure policy for DownloadManager transfer status, speed smoothing and stall recovery.
@@ -66,17 +66,24 @@ internal object UpdateDownloadProgressPolicy {
     }
 
     /**
-     * - mirror source (not yet retried) stalled for the timeout -> cancel and retry GitHub direct once;
-     * - direct/running source stalled -> report a retryable failure;
-     * - direct pending/paused (waiting for network) stays waiting instead of failing.
+     * - multi-source records: a stalled running source (or stuck mirror) switches to the next source;
+     * - legacy mirror record (no next source): keeps the one-time direct retry action;
+     * - legacy direct/running source with no next source: retryable failure;
+     * - direct pending/paused (waiting for network) stays waiting instead of failing on a timer.
      */
     fun stallAction(
         status: Int,
         noGrowthMillis: Long,
         isMirror: Boolean,
         mirrorRetryDone: Boolean,
+        hasNextSource: Boolean = false,
     ): DownloadStallAction? {
         if (noGrowthMillis < STALL_TIMEOUT_MILLIS) return null
+        if (hasNextSource) {
+            if (status == STATUS_RUNNING) return DownloadStallAction.SWITCH_SOURCE
+            if (isMirror) return DownloadStallAction.SWITCH_SOURCE
+            return null
+        }
         if (isMirror && !mirrorRetryDone) return DownloadStallAction.RETRY_DIRECT
         if (status == STATUS_RUNNING) return DownloadStallAction.FAIL
         return null

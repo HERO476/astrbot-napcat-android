@@ -1,7 +1,13 @@
 package io.astrbot.android.runtime
 
 import io.astrbot.android.core.UpdateDownloadAccelerationPolicy
+import io.astrbot.android.core.UpdateDownloadCandidate
 import io.astrbot.android.core.UpdateDownloadSourceKind
+import io.astrbot.android.core.UpdateMultiSourcePolicy
+import io.astrbot.android.core.UpdateResumeMode
+import io.astrbot.android.core.UpdateResumePlan
+
+internal const val DEFAULT_MIRROR_RETRY_MESSAGE = "镜像源下载或校验失败，正在改用 GitHub 直连重试…"
 
 internal data class PendingApkUpdate(
     val version: String,
@@ -21,7 +27,52 @@ internal data class PendingApkUpdate(
     val mirrorRetryDone: Boolean = false,
     val lastSpeedBytesPerSec: Long = 0L,
     val attemptId: String = "",
+    val sources: List<UpdateDownloadCandidate> = emptyList(),
+    val failedSourceUrls: List<String> = emptyList(),
+    val sha256Source: String = "",
+    val resumeOffset: Long = 0L,
+    val resumeBasePath: String = "",
+    val resumePartPath: String = "",
+    val resumeSourceUrl: String = "",
+    val sourceNotice: String = "",
 )
+
+private fun legacyCandidate(record: PendingApkUpdate): UpdateDownloadCandidate {
+    val directUrl = record.url.trim()
+    val selected = record.selectedUrl.trim().ifBlank { directUrl }
+    val kind = UpdateDownloadSourceKind.values().firstOrNull { it.id == record.sourceKind } ?: UpdateDownloadSourceKind.DIRECT
+    val label = record.sourceLabel.ifBlank {
+        if (kind == UpdateDownloadSourceKind.MIRROR) UpdateDownloadSourceKind.MIRROR.label else UpdateDownloadSourceKind.DIRECT.label
+    }
+    val host = if (kind == UpdateDownloadSourceKind.MIRROR) {
+        runCatching { java.net.URI(selected).host }.getOrNull().orEmpty()
+    } else ""
+    return UpdateDownloadCandidate(selected, kind, host, label)
+}
+
+/** Effective ordered sources for both new multi-source records and legacy single-source records. */
+internal fun pendingSources(record: PendingApkUpdate): List<UpdateDownloadCandidate> {
+    if (record.sources.isNotEmpty()) return record.sources
+    val directUrl = record.url.trim()
+    val direct = UpdateDownloadCandidate(directUrl, UpdateDownloadSourceKind.DIRECT, label = UpdateDownloadSourceKind.DIRECT.label)
+    val current = legacyCandidate(record)
+    val result = mutableListOf<UpdateDownloadCandidate>()
+    if (current.url.isNotBlank()) result += current
+    if (current.kind == UpdateDownloadSourceKind.MIRROR && !record.mirrorRetryDone &&
+        directUrl.isNotBlank() && directUrl != current.url
+    ) {
+        result += direct
+    }
+    return result.ifEmpty { listOf(direct) }
+}
+
+internal fun pendingCurrentUrl(record: PendingApkUpdate): String =
+    record.selectedUrl.ifBlank { record.url }.trim()
+
+internal fun pendingHasNextSource(record: PendingApkUpdate): Boolean {
+    val failed = UpdateMultiSourcePolicy.failedAfter(record.failedSourceUrls, pendingCurrentUrl(record))
+    return UpdateMultiSourcePolicy.nextSource(pendingSources(record), failed) != null
+}
 
 /**
  * Coordinates pending-update persistence, permission-return continuation and process-recovery
@@ -49,6 +100,9 @@ internal class ApkUpdateFlow(
     private val discard: (PendingApkUpdate) -> Unit = {},
     private val clearRecord: () -> Unit = {},
     private val newAttemptId: (PendingApkUpdate) -> String = { it.attemptId },
+    private val partialBytes: (PendingApkUpdate) -> Long = { 0L },
+    private val hasLiveTask: (PendingApkUpdate) -> Boolean = { it.downloadId > 0L },
+    private val stopTask: (PendingApkUpdate) -> Unit = {},
 ) {
     companion object {
         const val PERMISSION_MESSAGE = "需要允许「伴星」安装未知应用，授权后将开始下载"
@@ -74,6 +128,8 @@ internal class ApkUpdateFlow(
                 permissionPromptNonce = nonce,
                 permissionHint = "",
                 sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                sourceNotice = record.sourceNotice,
+                expectedSha256Source = record.sha256Source,
                 attemptId = record.attemptId,
             ),
         )
@@ -86,27 +142,90 @@ internal class ApkUpdateFlow(
                 phase = phase,
                 version = record.version,
                 message = message,
-                bytesDownloaded = 0L,
+                bytesDownloaded = record.resumeOffset.coerceAtLeast(0L),
                 totalBytes = record.size,
                 downloadId = record.downloadId,
                 apkPath = record.apkPath,
                 expectedSha256 = record.sha256,
+                expectedSha256Source = record.sha256Source,
                 packageSize = record.size,
                 permissionGranted = true,
                 permissionPromptNonce = currentState().permissionPromptNonce,
                 permissionHint = "",
                 sourceLabel = label,
+                sourceNotice = record.sourceNotice,
                 attemptId = record.attemptId,
             ),
         )
     }
 
+    /** Actual file byte count when available; falls back to a persisted valid partial size for tests/legacy. */
+    private fun partialOf(record: PendingApkUpdate): Long {
+        val actual = partialBytes(record).coerceAtLeast(0L)
+        if (actual > 0L) return actual
+        return if (record.resumeOffset > 0L && apkExists(record)) record.resumeOffset.coerceAtLeast(0L) else 0L
+    }
+
+    private fun sameResumeSource(record: PendingApkUpdate): Boolean =
+        record.resumeSourceUrl.isBlank() || record.resumeSourceUrl == pendingCurrentUrl(record)
+
+    private fun resumeRecord(record: PendingApkUpdate, partial: Long): PendingApkUpdate {
+        val plan = UpdateMultiSourcePolicy.resumePlan(
+            existingDownloadId = -1L,
+            existingTaskActive = false,
+            sameSource = sameResumeSource(record),
+            partialBytes = partial,
+            expectedSize = record.size,
+        )
+        if (plan.mode != UpdateResumeMode.RANGE) {
+            return record.copy(
+                resumeOffset = 0L,
+                resumeBasePath = "",
+                resumePartPath = "",
+                resumeSourceUrl = "",
+                downloadId = -1L,
+                ready = false,
+                verifiedSize = 0L,
+                verifiedMtime = 0L,
+                verifiedSha = "",
+            )
+        }
+        return record.copy(
+            resumeOffset = plan.offsetBytes,
+            resumeBasePath = record.resumeBasePath.ifBlank { record.apkPath },
+            resumePartPath = "",
+            resumeSourceUrl = pendingCurrentUrl(record),
+            downloadId = -1L,
+            ready = false,
+            verifiedSize = 0L,
+            verifiedMtime = 0L,
+            verifiedSha = "",
+        )
+    }
+
     private fun dispatch(record: PendingApkUpdate, allowAutoInstall: Boolean) {
         when {
-            record.downloadId > 0L -> query(record, allowAutoInstall)
+            record.downloadId > 0L -> {
+                if (hasLiveTask(record)) query(record, allowAutoInstall)
+                else recoverMissingTaskLocked(record, allowAutoInstall)
+            }
             apkExists(record) -> {
-                publishDispatched(record, ApkUpdatePhase.VERIFYING, "正在校验安装包…")
-                verify(record, allowAutoInstall)
+                val partial = partialOf(record)
+                val plan = UpdateMultiSourcePolicy.resumePlan(
+                    existingDownloadId = -1L,
+                    existingTaskActive = false,
+                    sameSource = sameResumeSource(record),
+                    partialBytes = partial,
+                    expectedSize = record.size,
+                )
+                if (plan.mode == UpdateResumeMode.RANGE && pendingCurrentUrl(record).isNotBlank()) {
+                    val resumed = resumeRecord(record, partial)
+                    publishDispatched(resumed, ApkUpdatePhase.DOWNLOADING, "检测到未完成的安装包，正在断点续传…")
+                    enqueue(resumed)
+                } else {
+                    publishDispatched(record, ApkUpdatePhase.VERIFYING, "正在校验安装包…")
+                    verify(record, allowAutoInstall)
+                }
             }
             else -> {
                 publishDispatched(record, ApkUpdatePhase.DOWNLOADING, "正在开始下载更新包…")
@@ -126,26 +245,71 @@ internal class ApkUpdateFlow(
             if (current.phase == ApkUpdatePhase.READY && isReadyStateApkPresent(current)) return false
             if (current.phase == ApkUpdatePhase.NEED_PERMISSION && current.permissionPromptNonce > 0L) return false
         }
-        val existing = readRecord()?.takeIf { it.version == record.version && it.url == record.url }
+        val rawExisting = readRecord()
+        val existing = rawExisting?.takeIf { it.version == record.version && it.url == record.url }
+        // New version or different release URL: old partial/record is no longer reusable.
+        if (rawExisting != null && existing == null) discard(rawExisting)
         if (existing != null && existing.ready && isReadyValid(existing)) {
             publishReady(existing, "安装包已下载并通过校验，点击「立即安装」继续")
             return true
         }
-        // A fresh user retry must never inherit a stale DownloadManager id/path/verified fields.
-        if (existing != null) discard(existing)
-        val pending = record.copy(
-            downloadId = -1L,
-            apkPath = "",
-            ready = false,
-            verifiedSize = 0L,
-            verifiedMtime = 0L,
-            verifiedSha = "",
-            selectedUrl = "",
-            sourceKind = UpdateDownloadSourceKind.DIRECT.id,
-            sourceLabel = "",
-            mirrorRetryDone = false,
-            lastSpeedBytesPerSec = 0L,
-        )
+        val existingPartial = if (existing != null) partialOf(existing) else 0L
+        val existingResumeSource = existing?.resumeSourceUrl?.takeIf { it.isNotBlank() }
+            ?: existing?.let { pendingCurrentUrl(it) }.orEmpty()
+        val canResumePartial = existing != null &&
+            existing.apkPath.isNotBlank() &&
+            existing.resumeOffset > 0L &&
+            existingPartial > 0L &&
+            UpdateMultiSourcePolicy.isValidPartial(existingPartial, existing.size) &&
+            existingResumeSource.isNotBlank() &&
+            apkExists(existing)
+        val pending = if (canResumePartial && existing != null) {
+            // Same version + same release URL valid partial: preserve file/fields and resume via Range.
+            record.copy(
+                downloadId = -1L,
+                apkPath = existing.apkPath,
+                ready = false,
+                verifiedSize = 0L,
+                verifiedMtime = 0L,
+                verifiedSha = "",
+                selectedUrl = existing.selectedUrl.ifBlank { existing.url },
+                sourceKind = existing.sourceKind,
+                sourceLabel = existing.sourceLabel,
+                mirrorRetryDone = false,
+                lastSpeedBytesPerSec = 0L,
+                sources = existing.sources,
+                failedSourceUrls = emptyList(),
+                resumeOffset = existingPartial,
+                resumeBasePath = existing.resumeBasePath.ifBlank { existing.apkPath },
+                resumePartPath = "",
+                resumeSourceUrl = existingResumeSource,
+                sourceNotice = "",
+                sha256Source = record.sha256Source.ifBlank { existing.sha256Source },
+            )
+        } else {
+            // Cleanup boundary: different source/URL/version, verification failure, cancel, or invalid partial.
+            if (existing != null) discard(existing)
+            record.copy(
+                downloadId = -1L,
+                apkPath = "",
+                ready = false,
+                verifiedSize = 0L,
+                verifiedMtime = 0L,
+                verifiedSha = "",
+                selectedUrl = "",
+                sourceKind = UpdateDownloadSourceKind.DIRECT.id,
+                sourceLabel = "",
+                mirrorRetryDone = false,
+                lastSpeedBytesPerSec = 0L,
+                sources = emptyList(),
+                failedSourceUrls = emptyList(),
+                resumeOffset = 0L,
+                resumeBasePath = "",
+                resumePartPath = "",
+                resumeSourceUrl = "",
+                sourceNotice = "",
+            )
+        }
         if (!writeRecord(pending)) {
             fail("无法保存更新记录，请重试", pending.version, pending.sha256)
             return false
@@ -178,6 +342,7 @@ internal class ApkUpdateFlow(
                         permissionPromptNonce = current.permissionPromptNonce,
                         permissionHint = current.permissionHint,
                         sourceLabel = (record?.sourceLabel ?: current.sourceLabel).ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                        expectedSha256Source = record?.sha256Source ?: current.expectedSha256Source,
                         attemptId = record?.attemptId ?: current.attemptId,
                     ),
                 )
@@ -207,7 +372,11 @@ internal class ApkUpdateFlow(
     }
 
     /** Process/window resume recovery: no extra user click required if permission is already granted. */
-    fun resume(allowAutoInstall: Boolean = false) = synchronized(lock) {
+    fun resume(allowAutoInstall: Boolean = false) {
+        synchronized(lock) { resumeLocked(allowAutoInstall) }
+    }
+
+    private fun resumeLocked(allowAutoInstall: Boolean) {
         val record = readRecord()
         val current = currentState()
         if (record == null) {
@@ -233,6 +402,8 @@ internal class ApkUpdateFlow(
                         permissionGranted = canInstall(),
                         permissionPromptNonce = current.permissionPromptNonce,
                         sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                        sourceNotice = record.sourceNotice,
+                        expectedSha256Source = record.sha256Source,
                         attemptId = record.attemptId,
                     ),
                 )
@@ -242,14 +413,138 @@ internal class ApkUpdateFlow(
             return
         }
         when {
-            record.downloadId > 0L -> query(record, allowAutoInstall)
-            apkExists(record) -> verify(record, allowAutoInstall)
+            record.downloadId > 0L -> {
+                val partial = partialOf(record)
+                val plan = UpdateMultiSourcePolicy.resumePlan(
+                    existingDownloadId = record.downloadId,
+                    existingTaskActive = hasLiveTask(record),
+                    sameSource = sameResumeSource(record),
+                    partialBytes = partial,
+                    expectedSize = record.size,
+                )
+                when (plan.mode) {
+                    UpdateResumeMode.REUSE_TASK -> query(record, allowAutoInstall)
+                    UpdateResumeMode.RANGE -> recoverMissingTaskLocked(record, allowAutoInstall, plan)
+                    UpdateResumeMode.FRESH -> recoverMissingTaskLocked(record, allowAutoInstall, plan)
+                }
+            }
+            apkExists(record) -> {
+                val partial = partialOf(record)
+                val plan = UpdateMultiSourcePolicy.resumePlan(
+                    existingDownloadId = -1L,
+                    existingTaskActive = false,
+                    sameSource = sameResumeSource(record),
+                    partialBytes = partial,
+                    expectedSize = record.size,
+                )
+                if (plan.mode == UpdateResumeMode.RANGE && pendingCurrentUrl(record).isNotBlank()) {
+                    val resumed = resumeRecord(record, partial)
+                    publishDispatched(resumed, ApkUpdatePhase.DOWNLOADING, "检测到未完成的安装包，正在断点续传…")
+                    enqueue(resumed)
+                } else {
+                    verify(record, allowAutoInstall)
+                }
+            }
             record.url.isNotBlank() -> {
                 if (canInstall()) dispatch(record, allowAutoInstall)
                 else publishNeedPermission(record, prompt = false, message = PERMISSION_MESSAGE)
             }
             else -> cleanup(record)
         }
+    }
+
+    /**
+     * Recovery when a persisted DownloadManager id no longer exists (task lost):
+     * valid same-source partial -> new attemptId + Range resume; complete local file -> verify;
+     * unusable partial -> fresh download of the same source. Never verifies an incomplete partial as APK.
+     */
+    fun recoverMissingTask(allowAutoInstall: Boolean = false): Boolean = synchronized(lock) {
+        val record = readRecord() ?: return false
+        if (!isNewerVersion(record.version)) {
+            cleanup(record)
+            return false
+        }
+        if (record.ready) {
+            if (isReadyValid(record)) publishReady(record, "安装包已下载并通过校验，点击「立即安装」继续")
+            else fail("已下载的安装包校验信息失效，请重新下载", record.version, record.sha256)
+            return true
+        }
+        recoverMissingTaskLocked(record, allowAutoInstall)
+    }
+
+    private fun recoverMissingTaskLocked(
+        record: PendingApkUpdate,
+        allowAutoInstall: Boolean,
+        planOverride: UpdateResumePlan? = null,
+    ): Boolean {
+        if (record.downloadId > 0L) stopTask(record)
+        if (!canInstall()) {
+            publishNeedPermission(record, prompt = false, message = PERMISSION_MESSAGE)
+            return true
+        }
+        val partial = partialOf(record)
+        val plan = planOverride ?: UpdateMultiSourcePolicy.resumePlan(
+            existingDownloadId = record.downloadId,
+            existingTaskActive = false,
+            sameSource = sameResumeSource(record),
+            partialBytes = partial,
+            expectedSize = record.size,
+        )
+        val newAttempt = newAttemptId(record).ifBlank { record.attemptId }
+        if (plan.mode == UpdateResumeMode.RANGE) {
+            val message = "下载任务丢失，正在从断点续传…"
+            val resumed = record.copy(
+                attemptId = newAttempt,
+                downloadId = -1L,
+                apkPath = record.apkPath,
+                ready = false,
+                verifiedSize = 0L,
+                verifiedMtime = 0L,
+                verifiedSha = "",
+                resumeOffset = plan.offsetBytes,
+                resumeBasePath = record.resumeBasePath.ifBlank { record.apkPath },
+                resumePartPath = "",
+                resumeSourceUrl = pendingCurrentUrl(record),
+                lastSpeedBytesPerSec = 0L,
+                sourceNotice = message,
+            )
+            if (!writeRecord(resumed)) {
+                fail("无法保存更新记录，请重试", resumed.version, resumed.sha256)
+                return false
+            }
+            publishDispatched(resumed, ApkUpdatePhase.DOWNLOADING, message)
+            enqueue(resumed)
+            return true
+        }
+        val completeLocal = record.size > 0L && partial >= record.size && apkExists(record)
+        if (completeLocal) {
+            publishDispatched(record, ApkUpdatePhase.VERIFYING, "下载任务已丢失，正在校验本地完整安装包…")
+            verify(record, allowAutoInstall)
+            return true
+        }
+        val message = "下载任务已丢失，正在重新开始下载…"
+        val fresh = record.copy(
+            attemptId = newAttempt,
+            downloadId = -1L,
+            apkPath = "",
+            ready = false,
+            verifiedSize = 0L,
+            verifiedMtime = 0L,
+            verifiedSha = "",
+            resumeOffset = 0L,
+            resumeBasePath = "",
+            resumePartPath = "",
+            resumeSourceUrl = "",
+            lastSpeedBytesPerSec = 0L,
+            sourceNotice = message,
+        )
+        if (!writeRecord(fresh)) {
+            fail("无法保存更新记录，请重试", fresh.version, fresh.sha256)
+            return false
+        }
+        publishDispatched(fresh, ApkUpdatePhase.DOWNLOADING, message)
+        enqueue(fresh)
+        return true
     }
 
     fun requestPermissionPrompt() = synchronized(lock) {
@@ -292,9 +587,11 @@ internal class ApkUpdateFlow(
     }
 
     /**
-     * Handles a DownloadManager failure or post-download verification failure. A mirror source may
-     * fall back to the original GitHub direct URL exactly once; direct failures stay failed.
-     * Returns true when a direct retry was started (or persistence failed and was reported via fail).
+     * Handles a DownloadManager failure, stall or post-download verification failure.
+     * Multi-source records switch to the next not-yet-failed source (each source is tried at most
+     * once); legacy mirror records keep their one-time GitHub direct fallback. Only after every
+     * source fails does the flow discard artifacts and enter the retryable FAILED state.
+     * Returns true when another source was started (or persistence failed and was reported via fail).
      */
     fun handleDownloadOrVerifyFailure(
         message: String,
@@ -316,41 +613,110 @@ internal class ApkUpdateFlow(
             }
             if (!matches) return false
         }
-        val canRetry = allowMirrorRetry && record != null &&
-            UpdateDownloadAccelerationPolicy.canRetryDirect(
-                sourceKind = record.sourceKind,
-                mirrorRetryDone = record.mirrorRetryDone,
-                directUrl = record.url,
-            )
-        if (record != null && canRetry) {
-            discard(record)
-            val retry = record.copy(
-                attemptId = newAttemptId(record).ifBlank { record.attemptId },
-                selectedUrl = record.url,
-                sourceKind = UpdateDownloadSourceKind.DIRECT.id,
-                sourceLabel = UpdateDownloadSourceKind.DIRECT.label,
-                mirrorRetryDone = true,
-                downloadId = -1L,
-                apkPath = "",
-                ready = false,
-                verifiedSize = 0L,
-                verifiedMtime = 0L,
-                verifiedSha = "",
-                lastSpeedBytesPerSec = 0L,
-            )
-            if (!writeRecord(retry)) {
-                fail("无法保存更新记录，请重试", version.ifBlank { record.version }, sha256.ifBlank { record.sha256 })
+        if (record != null) {
+            val current = legacyCandidate(record)
+            val candidates = pendingSources(record)
+            val failed = UpdateMultiSourcePolicy.failedAfter(record.failedSourceUrls, pendingCurrentUrl(record))
+            val next = UpdateMultiSourcePolicy.nextSource(candidates, failed)
+            if (allowMirrorRetry && next != null) {
+                discard(record)
+                val customMessage = mirrorRetryMessage != DEFAULT_MIRROR_RETRY_MESSAGE
+                val switchMessage = when {
+                    customMessage -> mirrorRetryMessage
+                    record.sources.isEmpty() -> DEFAULT_MIRROR_RETRY_MESSAGE
+                    message.contains("校验") || message.contains("SHA-256") || message.contains("不一致") ->
+                        "校验失败，已删除当前下载源安装包，正在切换下一个下载源（${next.label}）…"
+                    message.contains("长时间") || message.contains("无进度") || message.contains("无下载进度") ->
+                        "当前下载源长时间无进度，正在切换下一个下载源（${next.label}）…"
+                    else -> "当前下载源失败，正在清理残留文件并切换下一个下载源（${next.label}）…"
+                }
+                val retry = record.copy(
+                    attemptId = newAttemptId(record).ifBlank { record.attemptId },
+                    selectedUrl = next.url,
+                    sourceKind = next.kind.id,
+                    sourceLabel = next.label,
+                    mirrorRetryDone = true,
+                    sources = candidates,
+                    failedSourceUrls = failed,
+                    downloadId = -1L,
+                    apkPath = "",
+                    ready = false,
+                    verifiedSize = 0L,
+                    verifiedMtime = 0L,
+                    verifiedSha = "",
+                    lastSpeedBytesPerSec = 0L,
+                    resumeOffset = 0L,
+                    resumeBasePath = "",
+                    resumePartPath = "",
+                    resumeSourceUrl = "",
+                    sourceNotice = switchMessage,
+                )
+                if (!writeRecord(retry)) {
+                    fail("无法保存更新记录，请重试", version.ifBlank { record.version }, sha256.ifBlank { record.sha256 })
+                    return true
+                }
+                publishDispatched(retry, ApkUpdatePhase.DOWNLOADING, switchMessage)
+                enqueue(retry)
                 return true
             }
-            publishDispatched(retry, ApkUpdatePhase.DOWNLOADING, mirrorRetryMessage)
-            enqueue(retry)
-            return true
         }
-        // Terminal failure: always remove the old task/file before reporting a retryable FAILED state.
+        if (record != null) {
+            val failed = UpdateMultiSourcePolicy.failedAfter(record.failedSourceUrls, pendingCurrentUrl(record))
+            val partial = partialOf(record)
+            val canRetainPartial = !isNonRetainFailure(message) &&
+                UpdateMultiSourcePolicy.isValidPartial(partial, record.size) &&
+                record.apkPath.isNotBlank() &&
+                apkExists(record)
+            if (canRetainPartial) {
+                if (record.downloadId > 0L) stopTask(record)
+                val retained = record.copy(
+                    downloadId = -1L,
+                    apkPath = record.apkPath,
+                    ready = false,
+                    verifiedSize = 0L,
+                    verifiedMtime = 0L,
+                    verifiedSha = "",
+                    lastSpeedBytesPerSec = 0L,
+                    resumeOffset = partial,
+                    resumeBasePath = record.resumeBasePath.ifBlank { record.apkPath },
+                    resumePartPath = "",
+                    resumeSourceUrl = pendingCurrentUrl(record),
+                    failedSourceUrls = failed,
+                    sourceNotice = message,
+                )
+                if (writeRecord(retained)) {
+                    publish(
+                        ApkUpdateState(
+                            phase = ApkUpdatePhase.FAILED,
+                            version = version.ifBlank { record.version },
+                            message = message,
+                            error = message,
+                            bytesDownloaded = partial,
+                            totalBytes = record.size,
+                            downloadId = -1L,
+                            apkPath = record.apkPath,
+                            expectedSha256 = sha256.ifBlank { record.sha256 },
+                            expectedSha256Source = record.sha256Source,
+                            packageSize = record.size,
+                            sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                            sourceNotice = message,
+                            attemptId = record.attemptId,
+                        ),
+                    )
+                    return false
+                }
+            }
+        }
+        // Terminal failure without a reusable partial: remove old task/file and report retryable FAILED.
         if (record != null) discard(record)
         fail(message, version.ifBlank { record?.version.orEmpty() }, sha256.ifBlank { record?.sha256.orEmpty() })
         false
     }
+
+    /** Verification/storage/cancel/merge failures must delete artifacts instead of retaining partials. */
+    private fun isNonRetainFailure(message: String): Boolean =
+        listOf("校验", "SHA-256", "不一致", "包名", "版本", "签名", "损坏", "空间", "存储", "取消", "合并", "断点续传", "安装包信息", "缺少有效")
+            .any { message.contains(it) }
 
     private fun matchesExpectedAttempt(record: PendingApkUpdate?, attemptId: String, downloadId: Long): Boolean {
         if (record == null) return false

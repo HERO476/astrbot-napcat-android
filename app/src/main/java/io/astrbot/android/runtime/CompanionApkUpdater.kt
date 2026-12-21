@@ -24,7 +24,11 @@ import io.astrbot.android.core.PermissionFallbackPolicy
 import io.astrbot.android.core.PermissionSettingsTarget
 import io.astrbot.android.core.UpdateDownloadAccelerationPolicy
 import io.astrbot.android.core.UpdateDownloadBackgroundPolicy
+import io.astrbot.android.core.UpdateDownloadCandidate
 import io.astrbot.android.core.UpdateDownloadSourceKind
+import io.astrbot.android.core.UpdateMultiSourcePolicy
+import io.astrbot.android.core.UpdateResumeLayout
+import io.astrbot.android.core.UpdateResumeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +42,8 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
@@ -55,11 +61,13 @@ data class ApkUpdateState(
     val apkPath: String = "",
     val error: String = "",
     val expectedSha256: String = "",
+    val expectedSha256Source: String = "",
     val packageSize: Long = 0L,
     val permissionGranted: Boolean = false,
     val permissionPromptNonce: Long = 0L,
     val permissionHint: String = "",
     val sourceLabel: String = "",
+    val sourceNotice: String = "",
     val speedBytesPerSec: Long = 0L,
     val attemptId: String = "",
     val waitingNetwork: Boolean = false,
@@ -104,6 +112,14 @@ object CompanionApkUpdater {
     private const val KEY_MIRROR_RETRY_DONE = "mirror_retry_done"
     private const val KEY_LAST_SPEED = "last_speed"
     private const val KEY_ATTEMPT_ID = "attempt_id"
+    private const val KEY_SOURCES = "sources"
+    private const val KEY_FAILED_SOURCE_URLS = "failed_source_urls"
+    private const val KEY_SHA256_SOURCE = "sha256_source"
+    private const val KEY_RESUME_OFFSET = "resume_offset"
+    private const val KEY_RESUME_BASE_PATH = "resume_base_path"
+    private const val KEY_RESUME_PART_PATH = "resume_part_path"
+    private const val KEY_SOURCE_NOTICE = "source_notice"
+    private const val KEY_RESUME_SOURCE_URL = "resume_source_url"
     private const val KEY_ACCELERATE = "accelerate_download"
     private const val MIN_FREE_SPACE = 64L * 1024 * 1024
 
@@ -343,12 +359,23 @@ object CompanionApkUpdater {
             fail(app, "该 Release 未提供可用的 arm64-v8a APK 下载地址，请前往 GitHub 手动下载", version, sha256, attemptId = attemptId)
             return
         }
+        if (!UpdateMultiSourcePolicy.isValidExpectedSha256(sha256)) {
+            fail(
+                app,
+                "该 Release 缺少有效的 SHA-256 校验值（需 Release .sha256 或内置校验清单），已拒绝下载安装包",
+                version,
+                sha256,
+                attemptId = attemptId,
+            )
+            return
+        }
         val record = PendingApkUpdate(
             version = version,
             url = url,
             name = safeFileName(name, version),
             size = result.downloadSize.coerceAtLeast(0L),
             sha256 = sha256,
+            sha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
             attemptId = attemptId,
         )
         flow(app).prepare(record)
@@ -386,7 +413,13 @@ object CompanionApkUpdater {
         },
         apkExists = { record -> record.apkPath.takeIf { it.isNotBlank() }?.let(::File)?.isFile == true },
         currentState = { _state.value },
-        publish = { state -> _state.value = state },
+        publish = { state ->
+            _state.value = state
+            if (state.phase == ApkUpdatePhase.FAILED) {
+                progressJob?.cancel()
+                progressJob = null
+            }
+        },
         enqueue = { record -> startDownload(app, record) },
         query = { record, allowAutoInstall -> queryAndApply(app, record, allowAutoInstall) },
         verify = { record, allowAutoInstall -> verifyDownloaded(app, record, allowAutoInstall) },
@@ -402,6 +435,11 @@ object CompanionApkUpdater {
         discard = { record -> discardDownload(app, record) },
         clearRecord = { clearRecord(app) },
         newAttemptId = { nextAttemptId() },
+        partialBytes = { record ->
+            record.apkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }?.length() ?: 0L
+        },
+        hasLiveTask = { record -> record.downloadId > 0L && query(app, record.downloadId) != null },
+        stopTask = { record -> removeDownloadTask(app, record.downloadId) },
     )
 
     private fun cancelDownloadInternal(app: Context) {
@@ -437,6 +475,7 @@ object CompanionApkUpdater {
                 downloadId = record?.downloadId ?: current.downloadId,
                 apkPath = file.absolutePath,
                 expectedSha256 = expectedSha,
+                expectedSha256Source = record?.sha256Source ?: current.expectedSha256Source,
                 packageSize = file.length(),
                 sourceLabel = (record?.sourceLabel ?: current.sourceLabel).ifBlank { UpdateDownloadSourceKind.DIRECT.label },
                 attemptId = record?.attemptId ?: current.attemptId,
@@ -457,6 +496,7 @@ object CompanionApkUpdater {
             downloadId = record?.downloadId ?: current.downloadId,
             apkPath = file.absolutePath,
             expectedSha256 = expectedSha,
+            expectedSha256Source = record?.sha256Source ?: current.expectedSha256Source,
             packageSize = file.length(),
             sourceLabel = record?.sourceLabel ?: current.sourceLabel,
             attemptId = record?.attemptId ?: current.attemptId,
@@ -538,7 +578,7 @@ object CompanionApkUpdater {
         )
     }
 
-    /** Probes direct + mirror candidates (unless already selected) and returns the chosen source. */
+    /** Probes direct + mirror candidates (unless already selected) and returns the ordered source plan. */
     private suspend fun resolveDownloadSource(app: Context, pending: PendingApkUpdate): PendingApkUpdate {
         if (pending.selectedUrl.isNotBlank()) return pending
         val candidates = UpdateDownloadAccelerationPolicy.candidates(
@@ -553,32 +593,37 @@ object CompanionApkUpdater {
                 selectedUrl = direct.url,
                 sourceKind = direct.kind.id,
                 sourceLabel = direct.label,
+                sources = listOf(direct),
+                failedSourceUrls = emptyList(),
             )
         }
         _state.update {
             if (it.version == pending.version) it.copy(
                 phase = ApkUpdatePhase.DOWNLOADING,
-                message = "正在测速选择最快下载源…",
+                message = "正在测速并生成多源回退顺序…",
                 sourceLabel = "正在选择下载源…",
                 speedBytesPerSec = 0L,
                 waitingNetwork = false,
                 paused = false,
             ) else it
         }
-        val selected = try {
-            UpdateDownloadAccelerationPolicy.selectSource(candidates) { candidate ->
+        val ordered = try {
+            UpdateDownloadAccelerationPolicy.selectSources(candidates) { candidate ->
                 UpdateDownloadProber.probe(candidate, pending.size)
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Throwable) {
             // Probe failures must never block the update: fall back to GitHub direct.
-            candidates.first()
-        }
+            listOf(candidates.first())
+        }.ifEmpty { listOf(candidates.first()) }
+        val selected = ordered.first()
         return pending.copy(
             selectedUrl = selected.url,
             sourceKind = selected.kind.id,
             sourceLabel = selected.label,
+            sources = ordered,
+            failedSourceUrls = emptyList(),
         )
     }
 
@@ -606,17 +651,65 @@ object CompanionApkUpdater {
             }
         }
         val target = File(dir, pending.name)
-        if (target.exists()) runCatching { target.delete() }
+        val recordedBase = selected.resumeBasePath.ifBlank { selected.apkPath }.takeIf { it.isNotBlank() }?.let(::File)
+        val sameSource = selected.resumeSourceUrl.isBlank() || selected.resumeSourceUrl == pending.url
+        val candidatePartial = when {
+            selected.resumeOffset > 0L && recordedBase != null && recordedBase.isFile &&
+                recordedBase.length() == selected.resumeOffset &&
+                UpdateMultiSourcePolicy.isValidPartial(selected.resumeOffset, selected.size) ->
+                selected.resumeOffset to recordedBase
+            selected.resumeOffset > 0L && recordedBase != null && recordedBase.isFile &&
+                UpdateMultiSourcePolicy.isValidPartial(recordedBase.length(), selected.size) ->
+                recordedBase.length() to recordedBase
+            selected.apkPath.isNotBlank() && target.isFile &&
+                UpdateMultiSourcePolicy.isValidPartial(target.length(), selected.size) ->
+                target.length() to target
+            else -> 0L to null
+        }
+        val plan = UpdateMultiSourcePolicy.resumePlan(
+            existingDownloadId = -1L,
+            existingTaskActive = false,
+            sameSource = sameSource,
+            partialBytes = candidatePartial.first,
+            expectedSize = selected.size,
+        )
+        val resumeOffset = if (plan.mode == UpdateResumeMode.RANGE) plan.offsetBytes else 0L
+        val resumeBase = if (resumeOffset > 0L) candidatePartial.second else null
+        val partFile = if (resumeOffset > 0L) File(dir, pending.name + ".resume") else null
+        if (resumeOffset > 0L) {
+            // Preserve the partial base file; DownloadManager writes the Range remainder separately.
+            partFile?.let { file -> if (file.exists()) runCatching { file.delete() } }
+            if (resumeBase == null || !resumeBase.isFile) {
+                fail(app, "断点续传文件已失效，请重试下载", pending.version, pending.sha256, attemptId = selected.attemptId)
+                return
+            }
+        } else {
+            // Cleanup boundary: different source / invalid partial / fresh start removes stale files.
+            if (target.exists()) runCatching { target.delete() }
+            partFile?.let { file -> if (file.exists()) runCatching { file.delete() } }
+            recordedBase?.takeIf { it.absolutePath != target.absolutePath && it.isFile }?.let { file ->
+                runCatching { file.delete() }
+            }
+            selected.resumePartPath.takeIf { it.isNotBlank() }?.let(::File)?.let { file ->
+                if (file.isFile) runCatching { file.delete() }
+            }
+        }
         removeDownloadTask(app, pending.downloadId)
         val request = runCatching {
-            DownloadManager.Request(Uri.parse(pending.url))
+            val baseRequest = DownloadManager.Request(Uri.parse(pending.url))
                 .setTitle("伴星 v${pending.version}")
-                .setDescription("正在下载更新安装包")
+                .setDescription(if (resumeOffset > 0L) "正在断点续传更新安装包" else "正在下载更新安装包")
                 .setMimeType("application/vnd.android.package-archive")
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, pending.name)
                 .setAllowedOverMetered(true)
                 .setAllowedOverRoaming(false)
+            if (resumeOffset > 0L && partFile != null && plan.rangeHeader.isNotBlank()) {
+                baseRequest
+                    .addRequestHeader("Range", plan.rangeHeader)
+                    .setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, partFile.name)
+            } else {
+                baseRequest.setDestinationInExternalFilesDir(app, Environment.DIRECTORY_DOWNLOADS, pending.name)
+            }
         }.getOrElse {
             fail(app, "外部存储不可用，无法下载更新包", pending.version, pending.sha256)
             return
@@ -628,6 +721,10 @@ object CompanionApkUpdater {
         val updated = selected.copy(
             downloadId = id,
             apkPath = target.absolutePath,
+            resumeOffset = if (resumeOffset > 0L) resumeOffset else 0L,
+            resumeBasePath = if (resumeOffset > 0L) resumeBase?.absolutePath.orEmpty() else "",
+            resumePartPath = if (resumeOffset > 0L) partFile?.absolutePath.orEmpty() else "",
+            resumeSourceUrl = if (resumeOffset > 0L) pending.url else "",
             ready = false,
             verifiedSize = 0L,
             verifiedMtime = 0L,
@@ -642,14 +739,18 @@ object CompanionApkUpdater {
         _state.value = ApkUpdateState(
             phase = ApkUpdatePhase.DOWNLOADING,
             version = updated.version,
-            message = "正在下载更新包…",
-            bytesDownloaded = 0L,
+            message = updated.sourceNotice.ifBlank {
+                if (resumeOffset > 0L) "正在断点续传更新包…" else "正在下载更新包…"
+            },
+            bytesDownloaded = resumeOffset,
             totalBytes = updated.size,
             downloadId = id,
             apkPath = updated.apkPath,
             expectedSha256 = updated.sha256,
+            expectedSha256Source = updated.sha256Source,
             packageSize = updated.size,
             sourceLabel = updated.sourceLabel,
+            sourceNotice = updated.sourceNotice,
             speedBytesPerSec = 0L,
             attemptId = updated.attemptId,
         )
@@ -673,7 +774,8 @@ object CompanionApkUpdater {
                 if (!isCurrentPending(app, pending)) break
                 val snapshot = query(app, id)
                 if (snapshot == null) {
-                    handleFailure(app, pending, DownloadManager.ERROR_UNKNOWN)
+                    // Task disappeared mid-download: recover partial via Range instead of failing/discarding.
+                    flow(app).recoverMissingTask(allowAutoInstall = isAppForeground(app))
                     break
                 }
                 if (snapshot.status == DownloadManager.STATUS_SUCCESSFUL) {
@@ -685,27 +787,33 @@ object CompanionApkUpdater {
                     break
                 }
                 val now = System.nanoTime()
-                val bytes = snapshot.bytes.coerceAtLeast(0L)
-                if (lastProgressBytes < 0L || bytes != lastProgressBytes) {
-                    lastProgressBytes = bytes
+                val resumeOffset = pending.resumeOffset.coerceAtLeast(0L)
+                val rawBytes = snapshot.bytes.coerceAtLeast(0L)
+                val bytes = if (pending.size > 0L) {
+                    (resumeOffset + rawBytes).coerceAtMost(pending.size)
+                } else {
+                    resumeOffset + rawBytes
+                }
+                if (lastProgressBytes < 0L || rawBytes != lastProgressBytes) {
+                    lastProgressBytes = rawBytes
                     lastProgressNanos = now
-                    if (bytes > 0L) lastGrowthNanos = now
+                    if (rawBytes > 0L) lastGrowthNanos = now
                 }
                 if (lastSampleBytes < 0L || lastSampleNanos == 0L) {
-                    lastSampleBytes = bytes
+                    lastSampleBytes = rawBytes
                     lastSampleNanos = now
                 } else {
                     val elapsedMillis = (now - lastSampleNanos) / 1_000_000L
                     if (elapsedMillis >= 200L) {
-                        if (bytes > lastSampleBytes) lastGrowthNanos = now
+                        if (rawBytes > lastSampleBytes) lastGrowthNanos = now
                         lastSpeed = UpdateDownloadProgressPolicy.nextSpeed(
                             previousSpeed = lastSpeed,
                             previousBytes = lastSampleBytes,
-                            currentBytes = bytes,
+                            currentBytes = rawBytes,
                             elapsedMillis = elapsedMillis,
                             millisSinceGrowth = (now - lastGrowthNanos) / 1_000_000L,
                         )
-                        lastSampleBytes = bytes
+                        lastSampleBytes = rawBytes
                         lastSampleNanos = now
                     }
                 }
@@ -715,6 +823,7 @@ object CompanionApkUpdater {
                     noGrowthMillis = noGrowthMillis,
                     isMirror = pending.sourceKind == UpdateDownloadSourceKind.MIRROR.id,
                     mirrorRetryDone = pending.mirrorRetryDone,
+                    hasNextSource = pendingHasNextSource(pending),
                 )
                 if (stallAction != null) {
                     handleStall(app, pending, stallAction)
@@ -728,8 +837,9 @@ object CompanionApkUpdater {
                         waitingNetwork = transferStatus?.waiting == true,
                         paused = transferStatus?.paused == true,
                         bytesDownloaded = bytes,
-                        totalBytes = if (snapshot.total > 0L) snapshot.total else pending.size,
+                        totalBytes = if (pending.size > 0L) pending.size else if (snapshot.total > 0L) snapshot.total else 0L,
                         sourceLabel = sourceLabel.ifBlank { it.sourceLabel },
+                        sourceNotice = pending.sourceNotice,
                         speedBytesPerSec = lastSpeed,
                     ) else it
                 }
@@ -745,13 +855,14 @@ object CompanionApkUpdater {
     private fun handleStall(app: Context, pending: PendingApkUpdate, action: DownloadStallAction) {
         val message = when (action) {
             DownloadStallAction.RETRY_DIRECT -> "镜像源长时间无下载进度，正在改用 GitHub 直连重试…"
+            DownloadStallAction.SWITCH_SOURCE -> "当前下载源长时间无进度，正在切换下一个下载源…"
             DownloadStallAction.FAIL -> "下载长时间没有进度，请检查网络后重试"
         }
         flow(app).handleDownloadOrVerifyFailure(
             message,
             pending.version,
             pending.sha256,
-            allowMirrorRetry = action == DownloadStallAction.RETRY_DIRECT,
+            allowMirrorRetry = action != DownloadStallAction.FAIL,
             expectedAttemptId = pending.attemptId,
             expectedDownloadId = pending.downloadId,
             mirrorRetryMessage = message,
@@ -762,18 +873,8 @@ object CompanionApkUpdater {
         if (!isCurrentPending(app, pending)) return
         val snapshot = query(app, pending.downloadId)
         if (snapshot == null) {
-            val file = resolveDownloadedFile(app, pending)
-            if (file != null && file.isFile) {
-                verifyDownloaded(app, pending, allowAutoInstall)
-            } else {
-                flow(app).handleDownloadOrVerifyFailure(
-                    "下载记录已失效，请重试下载",
-                    pending.version,
-                    pending.sha256,
-                    expectedAttemptId = pending.attemptId,
-                    expectedDownloadId = pending.downloadId,
-                )
-            }
+            // DownloadManager task lost: resume existing partial via Range.
+            flow(app).recoverMissingTask(allowAutoInstall)
             return
         }
         when (snapshot.status) {
@@ -781,19 +882,26 @@ object CompanionApkUpdater {
             DownloadManager.STATUS_FAILED -> handleFailure(app, pending, snapshot.reason)
             else -> {
                 val transferStatus = UpdateDownloadProgressPolicy.statusOf(snapshot.status, snapshot.reason)
+                val resumeOffset = pending.resumeOffset.coerceAtLeast(0L)
+                val rawBytes = snapshot.bytes.coerceAtLeast(0L)
+                val shownBytes = if (pending.size > 0L) {
+                    (resumeOffset + rawBytes).coerceAtMost(pending.size)
+                } else resumeOffset + rawBytes
                 _state.value = ApkUpdateState(
                     phase = ApkUpdatePhase.DOWNLOADING,
                     version = pending.version,
-                    message = transferStatus?.text ?: "正在下载更新包…",
+                    message = transferStatus?.text ?: if (resumeOffset > 0L) "正在断点续传更新包…" else "正在下载更新包…",
                     waitingNetwork = transferStatus?.waiting == true,
                     paused = transferStatus?.paused == true,
-                    bytesDownloaded = snapshot.bytes.coerceAtLeast(0L),
-                    totalBytes = if (snapshot.total > 0L) snapshot.total else pending.size,
+                    bytesDownloaded = shownBytes,
+                    totalBytes = if (pending.size > 0L) pending.size else if (snapshot.total > 0L) snapshot.total else 0L,
                     downloadId = pending.downloadId,
                     apkPath = pending.apkPath,
                     expectedSha256 = pending.sha256,
+                    expectedSha256Source = pending.sha256Source,
                     packageSize = pending.size,
                     sourceLabel = pending.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                    sourceNotice = pending.sourceNotice,
                     speedBytesPerSec = pending.lastSpeedBytesPerSec,
                     attemptId = pending.attemptId,
                 )
@@ -810,17 +918,23 @@ object CompanionApkUpdater {
             _state.value = ApkUpdateState(
                 phase = ApkUpdatePhase.VERIFYING,
                 version = pending.version,
-                message = "下载完成，正在校验安装包…",
+                message = "下载完成，正在校验 SHA-256、包名、版本与签名…",
                 bytesDownloaded = pending.size,
                 totalBytes = pending.size,
                 downloadId = pending.downloadId,
                 apkPath = pending.apkPath,
                 expectedSha256 = pending.sha256,
+                expectedSha256Source = pending.sha256Source,
                 packageSize = pending.size,
                 sourceLabel = pending.sourceLabel,
+                sourceNotice = pending.sourceNotice,
                 attemptId = pending.attemptId,
             )
-            val file = resolveDownloadedFile(app, pending)
+            val file = if (pending.resumeOffset > 0L) {
+                assembleResumedApk(app, pending)
+            } else {
+                resolveDownloadedFile(app, pending)
+            }
             if (file == null || !file.isFile || file.length() <= 0L) {
                 flow(app).handleDownloadOrVerifyFailure(
                     "未找到已下载的安装包，请重试下载",
@@ -854,7 +968,9 @@ object CompanionApkUpdater {
         val length = file.length()
         if (pending.size > 0L && length != pending.size) {
             "安装包大小与 Release 记录不一致（$length ≠ ${pending.size} 字节），请重试下载"
-        } else if (pending.sha256.isNotBlank() && !sha256File(file).equals(pending.sha256, ignoreCase = true)) {
+        } else if (!UpdateMultiSourcePolicy.isValidExpectedSha256(pending.sha256)) {
+            "安装包缺少有效的 SHA-256 校验值（需 Release .sha256 或内置校验清单），已拒绝安装"
+        } else if (!sha256File(file).equals(pending.sha256, ignoreCase = true)) {
             "安装包 SHA-256 校验失败，请重试下载"
         } else {
             verifyApk(app, file)
@@ -868,6 +984,11 @@ object CompanionApkUpdater {
             verifiedSize = file.length(),
             verifiedMtime = file.lastModified(),
             verifiedSha = pending.sha256,
+            resumeOffset = 0L,
+            resumeBasePath = "",
+            resumePartPath = "",
+            resumeSourceUrl = "",
+            sourceNotice = "",
         )
         if (!writeRecord(app, verified)) {
             fail(app, "无法保存校验记录，请重试", verified.version, verified.sha256)
@@ -882,7 +1003,8 @@ object CompanionApkUpdater {
         if (File(record.apkPath).absolutePath != file.absolutePath) return false
         if (record.verifiedSize <= 0L || record.verifiedSize != file.length()) return false
         if (record.verifiedMtime <= 0L || record.verifiedMtime != file.lastModified()) return false
-        if (record.sha256.isNotBlank() && !record.verifiedSha.equals(record.sha256, ignoreCase = true)) return false
+        if (!UpdateMultiSourcePolicy.isValidExpectedSha256(record.sha256)) return false
+        if (!record.verifiedSha.equals(record.sha256, ignoreCase = true)) return false
         return true
     }
 
@@ -896,6 +1018,7 @@ object CompanionApkUpdater {
             downloadId = record.downloadId,
             apkPath = file.absolutePath,
             expectedSha256 = record.sha256,
+            expectedSha256Source = record.sha256Source,
             packageSize = file.length(),
             sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
             attemptId = record.attemptId,
@@ -912,6 +1035,7 @@ object CompanionApkUpdater {
             downloadId = record.downloadId,
             apkPath = file.absolutePath,
             expectedSha256 = record.sha256,
+            expectedSha256Source = record.sha256Source,
             packageSize = file.length(),
             sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
             attemptId = record.attemptId,
@@ -979,11 +1103,16 @@ object CompanionApkUpdater {
 
     private fun deletePendingArtifacts(app: Context, record: PendingApkUpdate?, extraFile: File? = null) {
         val state = _state.value
+        val dir = downloadDir(app)
         val files = listOfNotNull(
             extraFile,
             record?.apkPath?.takeIf { it.isNotBlank() }?.let(::File),
             state.apkPath.takeIf { it.isNotBlank() }?.let(::File),
+            record?.resumeBasePath?.takeIf { it.isNotBlank() }?.let(::File),
+            record?.resumePartPath?.takeIf { it.isNotBlank() }?.let(::File),
             record?.name?.takeIf { it.isNotBlank() }?.let { File(downloadDir(app), it) },
+            record?.name?.takeIf { it.isNotBlank() }?.let { File(dir, it + ".resume") },
+            record?.name?.takeIf { it.isNotBlank() }?.let { File(dir, it + ".assemble") },
         ).distinctBy { it.absolutePath }
         files.forEach { file -> runCatching { if (file.exists()) file.delete() } }
     }
@@ -996,9 +1125,14 @@ object CompanionApkUpdater {
 
     private fun discardDownload(app: Context, record: PendingApkUpdate) {
         removeDownloadTask(app, record.downloadId)
+        val dir = downloadDir(app)
         val files = listOfNotNull(
             record.apkPath.takeIf { it.isNotBlank() }?.let(::File),
-            record.name.takeIf { it.isNotBlank() }?.let { File(downloadDir(app), it) },
+            record.resumeBasePath.takeIf { it.isNotBlank() }?.let(::File),
+            record.resumePartPath.takeIf { it.isNotBlank() }?.let(::File),
+            record.name.takeIf { it.isNotBlank() }?.let { File(dir, it) },
+            record.name.takeIf { it.isNotBlank() }?.let { File(dir, it + ".resume") },
+            record.name.takeIf { it.isNotBlank() }?.let { File(dir, it + ".assemble") },
         ).distinctBy { it.absolutePath }
         files.forEach { file -> runCatching { if (file.exists()) file.delete() } }
     }
@@ -1059,6 +1193,59 @@ object CompanionApkUpdater {
         }
         val fallback = File(downloadDir(app), pending.name)
         return fallback.takeIf { it.isFile }
+    }
+
+    /**
+     * A resumed DownloadManager request downloads only the Range remainder into a separate part
+     * file; combine it with the validated local partial (or accept a full 200 response) before the
+     * mandatory SHA-256/package/version/signature verification.
+     */
+    private fun assembleResumedApk(app: Context, pending: PendingApkUpdate): File? {
+        val target = File(downloadDir(app), pending.name)
+        val base = pending.resumeBasePath.takeIf { it.isNotBlank() }?.let(::File) ?: target
+        val part = pending.resumePartPath.takeIf { it.isNotBlank() }?.let(::File)
+            ?: resolveDownloadedFile(app, pending)
+        if (!base.isFile || part == null || !part.isFile) return null
+        val layout = UpdateMultiSourcePolicy.classifyResumeFiles(base.length(), part.length(), pending.size)
+        return when (layout) {
+            UpdateResumeLayout.FULL_REMAINDER -> {
+                val copied = runCatching {
+                    if (part.absolutePath != target.absolutePath) {
+                        val tmp = File(target.parentFile, target.name + ".assemble")
+                        tmp.delete()
+                        part.copyTo(tmp, overwrite = true)
+                        if (target.exists()) target.delete()
+                        if (!tmp.renameTo(target)) tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                }.isSuccess
+                if (!copied) return null
+                if (part.absolutePath != target.absolutePath) runCatching { part.delete() }
+                if (base.absolutePath != target.absolutePath) runCatching { base.delete() }
+                target.takeIf { it.isFile && it.length() > 0L }
+            }
+            UpdateResumeLayout.APPEND_TO_BASE -> {
+                val tmp = File(target.parentFile, target.name + ".assemble")
+                val combined = runCatching {
+                    tmp.delete()
+                    tmp.outputStream().use { out ->
+                        base.inputStream().use { it.copyTo(out) }
+                        part.inputStream().use { it.copyTo(out) }
+                    }
+                    if (target.exists()) target.delete()
+                    if (!tmp.renameTo(target)) tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }.isSuccess
+                if (!combined) {
+                    runCatching { tmp.delete() }
+                    return null
+                }
+                if (part.absolutePath != target.absolutePath) runCatching { part.delete() }
+                if (base.absolutePath != target.absolutePath) runCatching { base.delete() }
+                target.takeIf { it.isFile && it.length() > 0L }
+            }
+            UpdateResumeLayout.INVALID -> null
+        }
     }
 
     private fun query(app: Context, id: Long): DownloadSnapshot? {
@@ -1157,6 +1344,52 @@ object CompanionApkUpdater {
 
     private fun settingsPrefs(app: Context) = app.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
 
+    private fun encodeSources(sources: List<UpdateDownloadCandidate>): String =
+        JSONArray().apply {
+            sources.forEach { source ->
+                put(
+                    JSONObject()
+                        .put("url", source.url)
+                        .put("kind", source.kind.id)
+                        .put("host", source.mirrorHost)
+                        .put("label", source.label),
+                )
+            }
+        }.toString()
+
+    private fun decodeSources(raw: String?): List<UpdateDownloadCandidate> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { index ->
+                val item = array.optJSONObject(index) ?: return@mapNotNull null
+                val url = item.optString("url").trim()
+                if (url.isBlank()) return@mapNotNull null
+                val kind = UpdateDownloadSourceKind.values()
+                    .firstOrNull { it.id == item.optString("kind") } ?: UpdateDownloadSourceKind.DIRECT
+                UpdateDownloadCandidate(
+                    url = url,
+                    kind = kind,
+                    mirrorHost = item.optString("host").orEmpty(),
+                    label = item.optString("label").takeIf { it.isNotBlank() } ?: kind.label,
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun encodeStringList(values: List<String>): String =
+        JSONArray().apply { values.forEach { put(it) } }.toString()
+
+    private fun decodeStringList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { index ->
+                array.optString(index).trim().takeIf { it.isNotBlank() }
+            }.distinct()
+        }.getOrDefault(emptyList())
+    }
+
     private fun readRecord(app: Context): PendingApkUpdate? {
         val p = prefs(app)
         val version = p.getString(KEY_VERSION, null)?.takeIf { it.isNotBlank() } ?: return null
@@ -1179,6 +1412,14 @@ object CompanionApkUpdater {
             mirrorRetryDone = p.getBoolean(KEY_MIRROR_RETRY_DONE, false),
             lastSpeedBytesPerSec = p.getLong(KEY_LAST_SPEED, 0L),
             attemptId = p.getString(KEY_ATTEMPT_ID, "").orEmpty(),
+            sources = decodeSources(p.getString(KEY_SOURCES, "")),
+            failedSourceUrls = decodeStringList(p.getString(KEY_FAILED_SOURCE_URLS, "")),
+            sha256Source = p.getString(KEY_SHA256_SOURCE, "").orEmpty(),
+            resumeOffset = p.getLong(KEY_RESUME_OFFSET, 0L),
+            resumeBasePath = p.getString(KEY_RESUME_BASE_PATH, "").orEmpty(),
+            resumePartPath = p.getString(KEY_RESUME_PART_PATH, "").orEmpty(),
+            resumeSourceUrl = p.getString(KEY_RESUME_SOURCE_URL, "").orEmpty(),
+            sourceNotice = p.getString(KEY_SOURCE_NOTICE, "").orEmpty(),
         )
     }
 
@@ -1201,6 +1442,14 @@ object CompanionApkUpdater {
             .putBoolean(KEY_MIRROR_RETRY_DONE, record.mirrorRetryDone)
             .putLong(KEY_LAST_SPEED, record.lastSpeedBytesPerSec)
             .putString(KEY_ATTEMPT_ID, record.attemptId)
+            .putString(KEY_SOURCES, encodeSources(record.sources))
+            .putString(KEY_FAILED_SOURCE_URLS, encodeStringList(record.failedSourceUrls))
+            .putString(KEY_SHA256_SOURCE, record.sha256Source)
+            .putLong(KEY_RESUME_OFFSET, record.resumeOffset)
+            .putString(KEY_RESUME_BASE_PATH, record.resumeBasePath)
+            .putString(KEY_RESUME_PART_PATH, record.resumePartPath)
+            .putString(KEY_RESUME_SOURCE_URL, record.resumeSourceUrl)
+            .putString(KEY_SOURCE_NOTICE, record.sourceNotice)
             .commit()
         if (!committed) return false
         val saved = readRecord(app) ?: return false
@@ -1237,4 +1486,12 @@ internal fun pendingRecordMatches(expected: PendingApkUpdate, saved: PendingApkU
         saved.sourceKind == expected.sourceKind &&
         saved.sourceLabel == expected.sourceLabel &&
         saved.mirrorRetryDone == expected.mirrorRetryDone &&
-        saved.attemptId == expected.attemptId
+        saved.attemptId == expected.attemptId &&
+        saved.sources == expected.sources &&
+        saved.failedSourceUrls == expected.failedSourceUrls &&
+        saved.sha256Source == expected.sha256Source &&
+        saved.resumeOffset == expected.resumeOffset &&
+        saved.resumeBasePath == expected.resumeBasePath &&
+        saved.resumePartPath == expected.resumePartPath &&
+        saved.resumeSourceUrl == expected.resumeSourceUrl &&
+        saved.sourceNotice == expected.sourceNotice

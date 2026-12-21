@@ -49,6 +49,7 @@ import io.astrbot.android.core.ApkUpdateUiPolicy
 import io.astrbot.android.core.PermissionFallbackPolicy
 import io.astrbot.android.core.UpdateEntryAction
 import io.astrbot.android.core.UpdateEntryPolicy
+import io.astrbot.android.core.UpdateMultiSourcePolicy
 import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.UpdateDownloadBackgroundPolicy
 import io.astrbot.android.core.ServiceId
@@ -2343,8 +2344,18 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                         r.downloadUrl.isNotBlank(),
                     )
                     r.downloadName.takeIf { it.isNotBlank() }?.let { StatusLine("安装包文件", it, null) }
-                    r.expectedSha256.takeIf { it.isNotBlank() }?.let {
-                        StatusLine("SHA-256 校验", "已随 Release 提供（${it.take(12)}…）", true)
+                    if (UpdateMultiSourcePolicy.isValidExpectedSha256(r.expectedSha256)) {
+                        StatusLine(
+                            "SHA-256 校验",
+                            "Release .sha256 资产已提供（${r.expectedSha256.trim().take(12)}…）",
+                            true,
+                        )
+                    } else {
+                        StatusLine(
+                            "SHA-256 校验",
+                            "SHA-256 缺失或格式非法（需 64 位十六进制，Release .sha256 或内置校验清单），将拒绝下载",
+                            false,
+                        )
                     }
                 }
                 r.checkedAtMillis.takeIf { it > 0L }?.let { StatusLine("结果时间", formatUpdateTime(it), null) }
@@ -2417,6 +2428,9 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                                     if (activeState.paused) "已暂停，等待网络恢复…" else if (activeState.waitingNetwork) "等待网络连接…" else "正在下载更新包…"
                                 }
                                 StatusLine("下载源", activeState.sourceLabel.ifBlank { "GitHub 直连" }, null)
+                                if (activeState.sourceNotice.isNotBlank()) {
+                                    StatusLine("源切换/校验", activeState.sourceNotice, false)
+                                }
                                 if (waiting) {
                                     StatusLine("下载状态", statusText, false)
                                 } else {
@@ -2453,8 +2467,13 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                             }
                             ApkUpdatePhase.VERIFYING -> {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
-                                Text(activeState.message.ifBlank { "正在校验安装包…" },
+                                Text(activeState.message.ifBlank { "正在校验 SHA-256、包名、版本与签名…" },
                                     style = MaterialTheme.typography.bodySmall)
+                                if (activeState.expectedSha256Source.isNotBlank()) {
+                                    Text("校验来源：${activeState.expectedSha256Source}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                             ApkUpdatePhase.READY -> {
                                 val sizeText = if (activeState.packageSize > 0L) "（${CompanionApkUpdater.formatBytes(activeState.packageSize)}）" else ""

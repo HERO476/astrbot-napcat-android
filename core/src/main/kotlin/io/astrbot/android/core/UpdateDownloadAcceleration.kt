@@ -231,4 +231,51 @@ object UpdateDownloadAccelerationPolicy {
 
     fun canRetryDirect(sourceKind: String, mirrorRetryDone: Boolean, directUrl: String): Boolean =
         sourceKind == UpdateDownloadSourceKind.MIRROR.id && !mirrorRetryDone && isEligiblePublicReleaseUrl(directUrl)
+
+    /** Pure ordered source list: valid probes by latency, with GitHub direct retained as fallback. */
+    fun orderedCandidates(
+        candidates: List<UpdateDownloadCandidate>,
+        outcomes: Map<String, UpdateDownloadProbeOutcome>,
+    ): List<UpdateDownloadCandidate> = UpdateMultiSourcePolicy.orderCandidates(candidates, outcomes)
+
+    /**
+     * Probes mirror candidates once (direct is fixed last fallback and never reordered by latency)
+     * and returns the complete ordered fallback list for this update.
+     * Direct-only candidate lists never probe, mirroring the existing acceleration policy.
+     */
+    suspend fun selectSources(
+        candidates: List<UpdateDownloadCandidate>,
+        budgetMs: Long = PROBE_TOTAL_BUDGET_MS,
+        probe: suspend (UpdateDownloadCandidate) -> UpdateDownloadProbeOutcome,
+    ): List<UpdateDownloadCandidate> {
+        if (candidates.isEmpty()) return emptyList()
+        if (candidates.size <= 1) return candidates
+        val probeCandidates = candidates.filter { it.kind == UpdateDownloadSourceKind.MIRROR }
+        if (probeCandidates.isEmpty()) return candidates
+        val outcomes = coroutineScope {
+            val channel = Channel<Pair<UpdateDownloadCandidate, UpdateDownloadProbeOutcome>>(probeCandidates.size)
+            val jobs = probeCandidates.map { candidate ->
+                launch {
+                    val outcome = try {
+                        probe(candidate)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (t: Throwable) {
+                        UpdateDownloadProbeOutcome(false, Long.MAX_VALUE, t.message ?: t.javaClass.simpleName)
+                    }
+                    channel.trySend(candidate to outcome)
+                }
+            }
+            val received = mutableListOf<Pair<UpdateDownloadCandidate, UpdateDownloadProbeOutcome>>()
+            withTimeoutOrNull(budgetMs.coerceAtLeast(1L)) {
+                repeat(probeCandidates.size) {
+                    received += channel.receive()
+                }
+            }
+            jobs.forEach { it.cancel() }
+            channel.close()
+            received.associate { it.first.url to it.second }
+        }
+        return UpdateMultiSourcePolicy.orderCandidates(candidates, outcomes)
+    }
 }
