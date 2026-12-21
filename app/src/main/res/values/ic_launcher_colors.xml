@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 伴星图标：珊瑚底色（与 README 色板一致） -->
-    <color name="ic_launcher_background">#E35D42</color>
+    <!-- 伴月图标：深空靛兜底色（adaptive 背景渐变见 ic_launcher_background.png） -->
+    <color name="ic_launcher_background">#10183A</color>
 </resources>

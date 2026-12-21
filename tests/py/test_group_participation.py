@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,18 @@ GROUP_FACT = "周五晚上开黑"
 
 
 class FakeEvent:
-    def __init__(self, umo=GROUP_UMO, text="今晚开黑吗", private=False, at_or_wake=False):
+    def __init__(
+        self,
+        umo=GROUP_UMO,
+        text="今晚开黑吗",
+        private=False,
+        at_or_wake=False,
+        sender_id="30003",
+        self_id="10000",
+        sender_name="群友B",
+        messages=None,
+        is_system=False,
+    ):
         self.unified_msg_origin = umo
         self.message_str = text
         self._private = private
@@ -29,6 +41,11 @@ class FakeEvent:
         self.is_wake = False
         self.stopped = False
         self.extras = {}
+        self._sender_id = sender_id
+        self._self_id = self_id
+        self._sender_name = sender_name
+        self._messages = messages
+        self.is_system = is_system
 
     def is_private_chat(self):
         return self._private
@@ -39,14 +56,22 @@ class FakeEvent:
     def set_extra(self, key, value):
         self.extras[key] = value
 
+    def get_extra(self, key=None, default=None):
+        if key is None:
+            return self.extras
+        return self.extras.get(key, default)
+
+    def get_messages(self):
+        return list(self._messages) if self._messages is not None else []
+
     def get_sender_name(self):
-        return "群友B"
+        return self._sender_name
 
     def get_sender_id(self):
-        return "30003"
+        return self._sender_id
 
     def get_self_id(self):
-        return "10000"
+        return self._self_id
 
 
 class FakeProvider:
@@ -63,6 +88,23 @@ class FakeProvider:
         if self.error:
             raise self.error
         return SimpleNamespace(completion_text=self.text)
+
+
+class CaptureLogger:
+    def __init__(self):
+        self.lines = []
+
+    def info(self, *args, **kwargs):
+        self.lines.append(" ".join(str(a) for a in args))
+
+    def warning(self, *args, **kwargs):
+        self.lines.append(" ".join(str(a) for a in args))
+
+    def error(self, *args, **kwargs):
+        self.lines.append(" ".join(str(a) for a in args))
+
+    def debug(self, *args, **kwargs):
+        self.lines.append(" ".join(str(a) for a in args))
 
 
 class FakeConversationManager:
@@ -139,14 +181,32 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         self.mod.SETTINGS_PATH = self.settings_path
         self.mod.JUDGE_TIMEOUT_SECONDS = 0.5
         self.mod.CONFIDENCE_THRESHOLD = 0.65
+        self.original_logger = self.mod.logger
 
     def tearDown(self):
+        self.mod.logger = self.original_logger
         self.tmp.cleanup()
 
     def make_plugin(self, provider):
         context = FakeContext(provider)
         plugin = self.mod.GroupParticipation(context)
+        recorded = []
+
+        async def record_wait(seconds):
+            recorded.append(seconds)
+
+        plugin._recorded_intervals = recorded
+        plugin._wait_reply_interval = record_wait
         return plugin, context
+
+    def seed_activity(self, plugin, count, umo=GROUP_UMO, age_seconds=0.0):
+        async def seed():
+            now = time.time()
+            for index in range(count):
+                event = FakeEvent(umo=umo, text=f"历史消息{index}")
+                await plugin._record_human_message(event, now=now - age_seconds - index * 0.01)
+
+        asyncio.run(seed())
 
     def test_private_fact_never_enters_group_prompt(self):
         provider = FakeProvider()
@@ -173,88 +233,122 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         self.assertEqual(context.outgoing, [])
 
     def test_non_json_missing_fields_low_confidence_are_silent(self):
-        cases = [
+        # Malformed / missing-field decisions are technical parse failures: silent even in a cold group.
+        parse_cases = [
             ("non-json", "我觉得可以聊"),
             ("empty-json", "{}"),
             ("missing-confidence", '{"reply": true, "reason": "x"}'),
             ("missing-reply", '{"confidence": 0.99, "reason": "x"}'),
             ("confidence-wrong-type", '{"reply": true, "confidence": "high"}'),
-            ("low-confidence", '{"reply": true, "confidence": 0.64, "reason": "x"}'),
-            ("reply-false", '{"reply": false, "confidence": 0.99, "reason": "x"}'),
         ]
-        for name, text in cases:
+        for name, text in parse_cases:
             with self.subTest(name=name):
                 provider = FakeProvider(text=text)
                 plugin, context = self.make_plugin(provider)
+                # Non-cold groups remain silent on malformed/missing judge decisions.
+                self.seed_activity(plugin, 6)
                 event = FakeEvent(text="随便聊聊")
                 asyncio.run(plugin.smart_group_gate(event))
                 self.assertTrue(event.stopped, name)
                 self.assertFalse(event.is_at_or_wake_command, name)
                 self.assertEqual(context.outgoing, [], name)
-                # A failed/low-confidence judge never consumes the hourly/cooldown guard.
+                self.assertEqual(plugin._state, {}, name)
+                self.assertEqual(plugin._recorded_intervals, [], name)
+
+        # Valid judge decisions that decline are silent in a non-cold group.
+        for name, text in [
+            ("low-confidence", '{"reply": true, "confidence": 0.64, "reason": "x"}'),
+            ("reply-false", '{"reply": false, "confidence": 0.99, "reason": "x"}'),
+        ]:
+            with self.subTest(name=name):
+                provider = FakeProvider(text=text)
+                plugin, context = self.make_plugin(provider)
+                self.seed_activity(plugin, 6)
+                event = FakeEvent(text="随便聊聊")
+                asyncio.run(plugin.smart_group_gate(event))
+                self.assertTrue(event.stopped, name)
+                self.assertFalse(event.is_at_or_wake_command, name)
+                self.assertEqual(context.outgoing, [], name)
                 self.assertEqual(plugin._state, {}, name)
 
-        # Threshold boundary: 0.65 passes, 0.6499 is silent.
-        boundary_pass = FakeProvider(text='{"reply": true, "confidence": 0.65, "reason": "ok"}')
-        plugin, _ = self.make_plugin(boundary_pass)
+        # Threshold boundary in a non-cold group: 0.65 passes, 0.6499 is silent.
+        boundary_pass_provider = FakeProvider(text='{"reply": true, "confidence": 0.65, "reason": "ok"}')
+        plugin, _ = self.make_plugin(boundary_pass_provider)
+        self.seed_activity(plugin, 6)
         event = FakeEvent(text="叫我一下")
         asyncio.run(plugin.smart_group_gate(event))
         self.assertFalse(event.stopped)
-        boundary_fail = FakeProvider(text='{"reply": true, "confidence": 0.6499, "reason": "ok"}')
-        plugin, _ = self.make_plugin(boundary_fail)
+        boundary_fail_provider = FakeProvider(text='{"reply": true, "confidence": 0.6499, "reason": "ok"}')
+        plugin, _ = self.make_plugin(boundary_fail_provider)
+        self.seed_activity(plugin, 6)
         event = FakeEvent(text="叫我一下")
         asyncio.run(plugin.smart_group_gate(event))
         self.assertTrue(event.stopped)
 
     def test_timeout_provider_error_empty_message_are_silent(self):
-        # Timeout
+        # Non-cold group: timeout/provider error stays silent; cold fallback is tested separately.
         self.mod.JUDGE_TIMEOUT_SECONDS = 0.05
         provider = FakeProvider(delay=0.4)
         plugin, context = self.make_plugin(provider)
+        self.seed_activity(plugin, 6)
         event = FakeEvent(text="超时测试")
         asyncio.run(plugin.smart_group_gate(event))
         self.assertTrue(event.stopped)
         self.assertFalse(event.is_at_or_wake_command)
         self.assertEqual(context.outgoing, [])
 
-        # Provider exception
+        # Provider exception in non-cold group
         self.mod.JUDGE_TIMEOUT_SECONDS = 0.5
         provider = FakeProvider(error=RuntimeError("boom"))
         plugin, _ = self.make_plugin(provider)
+        self.seed_activity(plugin, 6)
         event = FakeEvent(text="异常测试")
         asyncio.run(plugin.smart_group_gate(event))
         self.assertTrue(event.stopped)
 
-        # Empty / whitespace message
+        # Empty / whitespace / pure image / pure emoji message skipped without provider call.
         provider = FakeProvider()
         plugin, _ = self.make_plugin(provider)
-        event = FakeEvent(text="   ")
-        asyncio.run(plugin.smart_group_gate(event))
-        self.assertTrue(event.stopped)
+        for text in ("   ", "[图片]", "[表情:12]", "😀😀"):
+            event = FakeEvent(text=text)
+            asyncio.run(plugin.smart_group_gate(event))
+            self.assertTrue(event.stopped, text)
         self.assertEqual(len(provider.calls), 0)
 
-        # Provider unavailable
+        # Pure image component chain is skipped as well.
+        image_event = FakeEvent(
+            text="",
+            messages=[SimpleNamespace(type="Image"), SimpleNamespace(type="Face", id=12)],
+        )
+        asyncio.run(plugin.smart_group_gate(image_event))
+        self.assertTrue(image_event.stopped)
+        self.assertEqual(len(provider.calls), 0)
+
+        # Provider unavailable: silent even in a cold group.
         plugin, _ = self.make_plugin(None)
         event = FakeEvent(text="没有模型")
         asyncio.run(plugin.smart_group_gate(event))
         self.assertTrue(event.stopped)
+        self.assertFalse(event.is_at_or_wake_command)
 
     def test_judge_runs_before_guard_and_limits_are_per_umo(self):
         # 1) Order: judge must run before guard; failed judge never calls guard.
         calls = []
         provider = FakeProvider()
         plugin, _ = self.make_plugin(provider)
+        # Non-cold group: judge None/technical failure stays silent and must not call guard.
+        self.seed_activity(plugin, 6)
 
         async def failing_judge(event):
             calls.append("judge-fail")
             return None
 
-        async def spy_guard(umo):
+        async def spy_guard(umo, bypass_cooldown=False):
             calls.append(("guard", umo))
-            return True
+            return {"allowed": True, "over_limit": False, "cooldown_exempted": bool(bypass_cooldown)}
 
         plugin._judge = failing_judge
-        plugin._allow_by_guard = spy_guard
+        plugin._allow_by_guard_result = spy_guard
         event = FakeEvent(text="不通过判断")
         asyncio.run(plugin.smart_group_gate(event))
         self.assertTrue(event.stopped)
@@ -272,31 +366,391 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         self.assertFalse(event.stopped)
         self.assertEqual(calls, ["judge-pass", ("guard", GROUP_UMO)])
 
-        # 2) Per-UMO quota independence with real guard implementation.
+        # 2) Hourly limit is a soft limit: never blocks, records per-UMO usage and escalates plan.
         write_settings(self.root, groups={
             GROUP_UMO: {"mode": "smart", "hourly_limit": 1, "cooldown_seconds": 0},
             GROUP2_UMO: {"mode": "smart", "hourly_limit": 1, "cooldown_seconds": 0},
         })
         self.mod.SETTINGS = self.mod._SettingsStore()
         plugin, _ = self.make_plugin(FakeProvider())
+        self.assertFalse(hasattr(plugin, "_last_guard"))
+        first_guard = asyncio.run(plugin._allow_by_guard_result(GROUP_UMO))
+        self.assertTrue(first_guard["allowed"])
+        self.assertFalse(first_guard["over_limit"])
         self.assertTrue(asyncio.run(plugin._allow_by_guard(GROUP_UMO)))
-        self.assertFalse(asyncio.run(plugin._allow_by_guard(GROUP_UMO)))
-        self.assertTrue(asyncio.run(plugin._allow_by_guard(GROUP2_UMO)))
+        # Second call exceeds the soft limit but is still allowed (no hard stop).
+        second_guard = asyncio.run(plugin._allow_by_guard_result(GROUP_UMO))
+        self.assertTrue(second_guard["allowed"])
+        self.assertTrue(second_guard["over_limit"])
+        self.assertEqual(3, len(plugin._state[GROUP_UMO]))
+        other_guard = asyncio.run(plugin._allow_by_guard_result(GROUP2_UMO))
+        self.assertTrue(other_guard["allowed"])
+        self.assertFalse(other_guard["over_limit"])
         self.assertEqual(set(plugin._state.keys()), {GROUP_UMO, GROUP2_UMO})
+        self.assertEqual(len(plugin._state[GROUP_UMO]), 3)
+        self.assertEqual(len(plugin._state[GROUP2_UMO]), 1)
 
-        # 3) Cooldown also only guards after judge pass.
-        self.mod.STATE_PATH.unlink(missing_ok=True)
+        # 3) Cooldown remains an explicit fallback guard for non-cold groups.
+        self.mod.STATE_PATH = self.root / "state_cooldown.json"
         write_settings(self.root, groups={
             GROUP_UMO: {"mode": "smart", "hourly_limit": 0, "cooldown_seconds": 60},
         })
         self.mod.SETTINGS = self.mod._SettingsStore()
         plugin, _ = self.make_plugin(FakeProvider(text='{"reply": true, "confidence": 0.99, "reason": "ok"}'))
+        self.seed_activity(plugin, 6)
         event1 = FakeEvent(text="第一条")
         asyncio.run(plugin.smart_group_gate(event1))
         self.assertFalse(event1.stopped)
         event2 = FakeEvent(text="第二条")
         asyncio.run(plugin.smart_group_gate(event2))
         self.assertTrue(event2.stopped)
+
+    def test_cold_group_forces_reply_even_when_judge_returns_false(self):
+        provider = FakeProvider(text='{"reply": false, "confidence": 0.99, "reason": "闲聊"}')
+        plugin, context = self.make_plugin(provider)
+        event = FakeEvent(text="大家好")
+        asyncio.run(plugin.smart_group_gate(event))
+
+        self.assertFalse(event.stopped)
+        self.assertTrue(event.is_at_or_wake_command)
+        self.assertTrue(event.is_wake)
+        self.assertEqual(1, len(provider.calls))
+        decision = event.extras["group_participation_decision"]
+        plan = event.extras["group_participation_reply_plan"]
+        self.assertTrue(decision["reply"])
+        self.assertTrue(decision["cold"])
+        self.assertTrue(decision["forced_cold"])
+        self.assertFalse(decision["over_limit"])
+        self.assertEqual("medium", decision["thinking_level"])
+        self.assertEqual("medium", plan["thinking_level"])
+        self.assertEqual(self.mod.COLD_REPLY_INTERVAL_SECONDS, plan["reply_interval_seconds"])
+        self.assertEqual([plan["reply_interval_seconds"]], plugin._recorded_intervals)
+
+        # LLM request hook applies at least medium thinking instruction.
+        req = SimpleNamespace(system_prompt="基础提示词")
+        asyncio.run(plugin.apply_group_thinking_policy(event, req))
+        self.assertIn("中等思考强度", req.system_prompt)
+        self.assertIn("不要敷衍", req.system_prompt)
+
+        # Empty / pure image / pure emoji skipped even in cold group.
+        for text in ("", "   ", "[图片]", "[表情:12]", "😀😀"):
+            skipped = FakeEvent(text=text)
+            asyncio.run(plugin.smart_group_gate(skipped))
+            self.assertTrue(skipped.stopped, text)
+            self.assertFalse(skipped.is_at_or_wake_command, text)
+        self.assertEqual(1, len(provider.calls))
+
+        # Human text activity counting excludes bot, system, pure image and pure emoji.
+        self.mod.STATE_PATH = self.root / "state_activity.json"
+        activity_plugin, _ = self.make_plugin(FakeProvider())
+        non_human = [
+            FakeEvent(text="机器人自己", sender_id="10000"),
+            FakeEvent(text="系统消息", is_system=True),
+            FakeEvent(text="[图片]"),
+            FakeEvent(text="[表情:12]"),
+            FakeEvent(text="😀😀"),
+            FakeEvent(text=""),
+            FakeEvent(text="私聊消息", umo=FRIEND_UMO, private=True),
+        ]
+        for item in non_human:
+            asyncio.run(activity_plugin._record_human_message(item))
+        self.assertEqual(0, activity_plugin._recent_human_text_count(GROUP_UMO))
+        self.assertTrue(activity_plugin._is_cold_group(GROUP_UMO))
+
+        # <=5 recent human text messages is cold; 6 is no longer cold; >15 min old messages are ignored.
+        self.seed_activity(activity_plugin, 5, age_seconds=10)
+        self.assertEqual(5, activity_plugin._recent_human_text_count(GROUP_UMO))
+        self.assertTrue(activity_plugin._is_cold_group(GROUP_UMO))
+        self.seed_activity(activity_plugin, 1, age_seconds=0)
+        self.assertEqual(6, activity_plugin._recent_human_text_count(GROUP_UMO))
+        self.assertFalse(activity_plugin._is_cold_group(GROUP_UMO))
+        self.mod.STATE_PATH = self.root / "state_stale.json"
+        stale_plugin, _ = self.make_plugin(FakeProvider())
+        self.seed_activity(stale_plugin, 5, age_seconds=901)
+        self.assertEqual(0, stale_plugin._recent_human_text_count(GROUP_UMO))
+        self.assertTrue(stale_plugin._is_cold_group(GROUP_UMO))
+
+    def test_non_cold_group_judge_false_stays_silent(self):
+        provider = FakeProvider(text='{"reply": false, "confidence": 0.95, "reason": "闲聊"}')
+        plugin, context = self.make_plugin(provider)
+        self.seed_activity(plugin, 6)
+        self.assertFalse(plugin._is_cold_group(GROUP_UMO))
+        event = FakeEvent(text="今天天气不错")
+        asyncio.run(plugin.smart_group_gate(event))
+
+        self.assertTrue(event.stopped)
+        self.assertFalse(event.is_at_or_wake_command)
+        self.assertFalse(event.is_wake)
+        self.assertEqual(1, len(provider.calls))
+        self.assertEqual(plugin._state, {})
+        self.assertEqual(plugin._recorded_intervals, [])
+        self.assertNotIn("group_participation_reply_plan", event.extras)
+        self.assertEqual(context.outgoing, [])
+
+    def test_hourly_limit_is_soft_and_escalates_thinking_and_interval(self):
+        write_settings(self.root, groups={
+            GROUP_UMO: {"mode": "smart", "hourly_limit": 1, "cooldown_seconds": 0},
+        })
+        self.mod.SETTINGS = self.mod._SettingsStore()
+        provider = FakeProvider(text='{"reply": true, "confidence": 0.95, "reason": "在叫我"}')
+        plugin, _ = self.make_plugin(provider)
+
+        first = FakeEvent(text="第一句")
+        asyncio.run(plugin.smart_group_gate(first))
+        self.assertFalse(first.stopped)
+        first_plan = first.extras["group_participation_reply_plan"]
+        self.assertFalse(first_plan["over_limit"])
+        self.assertNotIn("软上限", provider.calls[0]["system_prompt"])
+
+        # Second reply exceeds the soft limit: judge is more cautious, thinking/interval escalate,
+        # but the reply is still allowed (not a hard stop).
+        second = FakeEvent(text="第二句")
+        asyncio.run(plugin.smart_group_gate(second))
+        self.assertFalse(second.stopped)
+        self.assertTrue(second.is_at_or_wake_command)
+        self.assertTrue(second.is_wake)
+        self.assertTrue(second.extras["group_participation_guard"]["over_limit"])
+        self.assertEqual(2, len(plugin._state[GROUP_UMO]))
+        second_plan = second.extras["group_participation_reply_plan"]
+        second_decision = second.extras["group_participation_decision"]
+        self.assertTrue(second_plan["over_limit"])
+        self.assertTrue(second_decision["over_limit"])
+        self.assertEqual("high", second_plan["thinking_level"])
+        self.assertEqual("high", second_plan["judge_caution"])
+        self.assertGreater(second_plan["reply_interval_seconds"], first_plan["reply_interval_seconds"])
+        self.assertEqual(second_plan["reply_interval_seconds"], plugin._recorded_intervals[-1])
+        self.assertGreater(second_plan["reply_interval_seconds"], self.mod.BASE_REPLY_INTERVAL_SECONDS)
+        self.assertEqual(2, len(provider.calls))
+        self.assertIn("软上限", provider.calls[1]["system_prompt"])
+        self.assertIn("更谨慎", provider.calls[1]["system_prompt"])
+
+        # LLM hook applies the stronger high-thinking instruction for the over-limit reply.
+        req = SimpleNamespace(system_prompt="基础提示词")
+        asyncio.run(plugin.apply_group_thinking_policy(second, req))
+        self.assertIn("高思考强度", req.system_prompt)
+        self.assertIn("谨慎", req.system_prompt)
+        # Default hourly limit remains 30; 0 means unlimited soft limit.
+        self.assertEqual(30, self.mod.DEFAULT_HOURLY_LIMIT)
+        self.assertEqual(30, self.mod.SETTINGS.rule("napcat:GroupMessage:other")["hourly_limit"])
+
+        # Non-cold group over the limit still replies when judge passes.
+        plugin2, _ = self.make_plugin(FakeProvider(text='{"reply": true, "confidence": 0.95, "reason": "ok"}'))
+        self.seed_activity(plugin2, 6)
+        self.mod.STATE_PATH.unlink(missing_ok=True)
+        async def seed_guard():
+            plugin2._state[GROUP_UMO] = [time.time()]
+        asyncio.run(seed_guard())
+        non_cold = FakeEvent(text="上限后仍要回复")
+        asyncio.run(plugin2.smart_group_gate(non_cold))
+        self.assertFalse(non_cold.stopped)
+        self.assertTrue(non_cold.is_at_or_wake_command)
+        self.assertTrue(non_cold.extras["group_participation_reply_plan"]["over_limit"])
+
+    def test_no_provider_cold_group_stays_silent_and_logs(self):
+        capture = CaptureLogger()
+        self.mod.logger = capture
+        plugin, context = self.make_plugin(None)
+        event = FakeEvent(text="没有模型时冷清群也不能回")
+        asyncio.run(plugin.smart_group_gate(event))
+        self.assertTrue(event.stopped)
+        self.assertFalse(event.is_at_or_wake_command)
+        self.assertEqual(plugin._state, {})
+        self.assertEqual(plugin._recorded_intervals, [])
+        self.assertEqual(context.outgoing, [])
+        self.assertTrue(any("provider unavailable" in line or "judge" in line for line in capture.lines))
+        self.assertFalse(any("不能回" in line for line in capture.lines))
+
+        # Cold + provider available: parse failure / provider exception log and fall back to reply.
+        capture2 = CaptureLogger()
+        self.mod.logger = capture2
+        parse_plugin, _ = self.make_plugin(FakeProvider(text="not-json"))
+        parse_event = FakeEvent(text="解析失败")
+        asyncio.run(parse_plugin.smart_group_gate(parse_event))
+        self.assertFalse(parse_event.stopped)
+        self.assertTrue(parse_event.is_at_or_wake_command)
+        self.assertTrue(parse_event.extras["group_participation_decision"]["judge_fallback"])
+        self.assertTrue(any("parse failed" in line for line in capture2.lines))
+        self.assertTrue(any("fallback reply" in line for line in capture2.lines))
+
+        capture3 = CaptureLogger()
+        self.mod.logger = capture3
+        error_plugin, _ = self.make_plugin(FakeProvider(error=RuntimeError("upstream down")))
+        error_event = FakeEvent(text="调用失败")
+        asyncio.run(error_plugin.smart_group_gate(error_event))
+        self.assertFalse(error_event.stopped)
+        self.assertTrue(error_event.extras["group_participation_decision"]["judge_fallback"])
+        self.assertTrue(any("judge failed, staying silent" in line for line in capture3.lines))
+        self.assertTrue(any("fallback reply" in line for line in capture3.lines))
+        self.assertFalse(any("调用失败" in line for line in capture3.lines))
+
+    def test_cold_group_judge_technical_failure_still_replies(self):
+        cases = [
+            ("timeout", lambda: (FakeProvider(delay=0.4), 0.05)),
+            ("non-json", lambda: (FakeProvider(text="not-json"), 0.5)),
+            ("exception", lambda: (FakeProvider(error=RuntimeError("boom")), 0.5)),
+        ]
+        for name, factory in cases:
+            with self.subTest(name=name):
+                provider, timeout = factory()
+                self.mod.STATE_PATH = self.root / f"state_cold_failure_{name}.json"
+                self.mod.JUDGE_TIMEOUT_SECONDS = timeout
+                capture = CaptureLogger()
+                self.mod.logger = capture
+                plugin, context = self.make_plugin(provider)
+                event = FakeEvent(text="冷清群判断失败也要回")
+                asyncio.run(plugin.smart_group_gate(event))
+
+                self.assertFalse(event.stopped, name)
+                self.assertTrue(event.is_at_or_wake_command, name)
+                self.assertTrue(event.is_wake, name)
+                decision = event.extras["group_participation_decision"]
+                self.assertTrue(decision["reply"], name)
+                self.assertEqual(0.0, decision["confidence"], name)
+                self.assertTrue(decision["forced_cold"], name)
+                self.assertTrue(decision["judge_fallback"], name)
+                self.assertFalse(decision["over_limit"], name)
+                self.assertEqual("medium", decision["thinking_level"], name)
+                self.assertEqual(self.mod.COLD_REPLY_INTERVAL_SECONDS, decision["reply_interval_seconds"], name)
+                self.assertEqual([self.mod.COLD_REPLY_INTERVAL_SECONDS], plugin._recorded_intervals, name)
+                self.assertEqual(1, len(provider.calls), name)
+                self.assertEqual(context.outgoing, [], name)
+                self.assertTrue(any("staying silent" in line or "parse failed" in line for line in capture.lines), name)
+                self.assertTrue(any("fallback reply" in line for line in capture.lines), name)
+                self.assertFalse(any("冷清群判断失败也要回" in line for line in capture.lines), name)
+
+        # Judge returns None even though a provider is available: cold fallback still replies.
+        self.mod.JUDGE_TIMEOUT_SECONDS = 0.5
+        self.mod.STATE_PATH = self.root / "state_cold_none_judge.json"
+        capture = CaptureLogger()
+        self.mod.logger = capture
+        provider = FakeProvider()
+        plugin, context = self.make_plugin(provider)
+
+        async def none_judge(event):
+            return None
+
+        plugin._judge = none_judge
+        event = FakeEvent(text="冷清群 judge 返回 None")
+        asyncio.run(plugin.smart_group_gate(event))
+        self.assertFalse(event.stopped)
+        self.assertTrue(event.is_at_or_wake_command)
+        decision = event.extras["group_participation_decision"]
+        self.assertTrue(decision["reply"])
+        self.assertEqual(0.0, decision["confidence"])
+        self.assertTrue(decision["forced_cold"])
+        self.assertTrue(decision["judge_fallback"])
+        self.assertEqual("medium", decision["thinking_level"])
+        self.assertTrue(any("fallback reply" in line for line in capture.lines))
+
+    def test_cold_group_exempts_cooldown(self):
+        write_settings(self.root, groups={
+            GROUP_UMO: {"mode": "smart", "hourly_limit": 0, "cooldown_seconds": 300},
+        })
+        self.mod.SETTINGS = self.mod._SettingsStore()
+        self.mod.STATE_PATH = self.root / "state_cold_cooldown.json"
+        provider = FakeProvider(text='{"reply": false, "confidence": 0.99, "reason": "闲聊"}')
+        plugin, _ = self.make_plugin(provider)
+
+        async def seed_recent_reply():
+            plugin._state[GROUP_UMO] = [time.time()]
+
+        asyncio.run(seed_recent_reply())
+        event1 = FakeEvent(text="冷清但冷却中第一条")
+        asyncio.run(plugin.smart_group_gate(event1))
+        self.assertFalse(event1.stopped)
+        self.assertTrue(event1.is_at_or_wake_command)
+        decision1 = event1.extras["group_participation_decision"]
+        guard1 = event1.extras["group_participation_guard"]
+        self.assertTrue(decision1["forced_cold"])
+        self.assertTrue(decision1["cooldown_exempted"])
+        self.assertTrue(guard1["allowed"])
+        self.assertTrue(guard1["cooldown_exempted"])
+        self.assertEqual(2, len(plugin._state[GROUP_UMO]))
+
+        # Still cold and still inside cooldown: must remain allowed, never silently blocked by cooldown.
+        event2 = FakeEvent(text="冷清但冷却中第二条")
+        asyncio.run(plugin.smart_group_gate(event2))
+        self.assertFalse(event2.stopped)
+        self.assertTrue(event2.is_at_or_wake_command)
+        self.assertTrue(event2.extras["group_participation_decision"]["cooldown_exempted"])
+        self.assertTrue(event2.extras["group_participation_guard"]["cooldown_exempted"])
+        self.assertEqual(3, len(plugin._state[GROUP_UMO]))
+
+    def test_concurrent_groups_over_limit_isolated(self):
+        write_settings(self.root, groups={
+            GROUP_UMO: {"mode": "smart", "hourly_limit": 1, "cooldown_seconds": 0},
+            GROUP2_UMO: {"mode": "smart", "hourly_limit": 30, "cooldown_seconds": 0},
+        })
+        self.mod.SETTINGS = self.mod._SettingsStore()
+        self.mod.STATE_PATH = self.root / "state_concurrent_groups.json"
+        provider = FakeProvider(text='{"reply": true, "confidence": 0.95, "reason": "ok"}', delay=0.02)
+        plugin, _ = self.make_plugin(provider)
+        self.seed_activity(plugin, 6, umo=GROUP_UMO)
+        self.seed_activity(plugin, 6, umo=GROUP2_UMO)
+
+        async def run_both():
+            plugin._state[GROUP_UMO] = [time.time()]  # already at soft limit (limit=1)
+            plugin._state[GROUP2_UMO] = []  # not over limit (limit=30)
+            event1 = FakeEvent(umo=GROUP_UMO, text="群一已超限")
+            event2 = FakeEvent(umo=GROUP2_UMO, text="群二未超限")
+            await asyncio.gather(plugin.smart_group_gate(event1), plugin.smart_group_gate(event2))
+            return event1, event2
+
+        event1, event2 = asyncio.run(run_both())
+        self.assertFalse(event1.stopped)
+        self.assertFalse(event2.stopped)
+        self.assertFalse(hasattr(plugin, "_last_guard"))
+        plan1 = event1.extras["group_participation_reply_plan"]
+        plan2 = event2.extras["group_participation_reply_plan"]
+        guard1 = event1.extras["group_participation_guard"]
+        guard2 = event2.extras["group_participation_guard"]
+        self.assertTrue(plan1["over_limit"])
+        self.assertFalse(plan2["over_limit"])
+        self.assertTrue(guard1["over_limit"])
+        self.assertFalse(guard2["over_limit"])
+        self.assertEqual("high", plan1["thinking_level"])
+        self.assertEqual("medium", plan2["thinking_level"])
+        self.assertGreater(plan1["reply_interval_seconds"], plan2["reply_interval_seconds"])
+        self.assertEqual(2, len(plugin._state[GROUP_UMO]))
+        self.assertEqual(1, len(plugin._state[GROUP2_UMO]))
+        self.assertEqual(2, len(provider.calls))
+        caution_calls = [call for call in provider.calls if "软上限" in call["system_prompt"]]
+        normal_calls = [call for call in provider.calls if "软上限" not in call["system_prompt"]]
+        self.assertEqual(1, len(caution_calls))
+        self.assertEqual(1, len(normal_calls))
+
+    def test_at_quote_wake_private_bypass_judge(self):
+        provider = FakeProvider()
+        plugin, _ = self.make_plugin(provider)
+        filt = self.mod.GroupParticipationFilter()
+        activity_filter = self.mod.GroupActivityFilter()
+
+        # @ / wake prefix / quoted reply are all flagged is_at_or_wake_command by AstrBot's wake stage.
+        for name, event in [
+            ("at", FakeEvent(text="在吗", at_or_wake=True)),
+            ("wake_prefix", FakeEvent(text="/help", at_or_wake=True)),
+            ("quote_reply", FakeEvent(text="回复你", at_or_wake=True)),
+            ("private", FakeEvent(umo=FRIEND_UMO, text="你好", private=True)),
+        ]:
+            with self.subTest(name=name):
+                self.assertFalse(filt.filter(event, None), name)
+                if name == "private":
+                    self.assertFalse(activity_filter.filter(event, None), name)
+        # Smart non-@ group message is handled by the plugin gate, not the activity-only tracker.
+        normal = FakeEvent(text="普通群消息")
+        self.assertTrue(filt.filter(normal, None))
+        self.assertFalse(activity_filter.filter(normal, None))
+        # Mention-only ordinary messages are activity-tracked then stopped, never judged/replied.
+        write_settings(self.root, groups={GROUP_UMO: {"mode": "mention_only"}})
+        self.mod.SETTINGS = self.mod._SettingsStore()
+        mention_only_normal = FakeEvent(text="仅@模式普通消息")
+        self.assertFalse(filt.filter(mention_only_normal, None))
+        self.assertTrue(activity_filter.filter(mention_only_normal, None))
+        tracked = FakeEvent(text="仅@模式普通消息")
+        asyncio.run(plugin.track_group_activity(tracked))
+        self.assertTrue(tracked.stopped)
+        self.assertFalse(tracked.is_at_or_wake_command)
+        self.assertEqual(len(provider.calls), 0)
 
     def test_filter_skips_at_private_and_never_sends_proactively(self):
         provider = FakeProvider()
@@ -311,8 +765,9 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         self.mod.SETTINGS = self.mod._SettingsStore()
         self.assertFalse(filt.filter(FakeEvent(text="仅@模式"), None))
 
-        # Only the group message handler is decorated; no proactive/scheduled handler exists.
+        # Only the group message handlers are decorated; no proactive/scheduled handler exists.
         self.assertEqual(getattr(self.mod.GroupParticipation.smart_group_gate, "_event_message_type", None), "GROUP_MESSAGE")
+        self.assertEqual(getattr(self.mod.GroupParticipation.track_group_activity, "_event_message_type", None), "GROUP_MESSAGE")
         handler_names = [
             name for name in dir(self.mod.GroupParticipation)
             if any(word in name.lower() for word in ("proactive", "greet", "schedule", "initiate", "send_"))

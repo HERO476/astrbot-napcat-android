@@ -150,7 +150,7 @@ private fun SessionEditDialog(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("智能参与（免@，先判断再回复）", style = MaterialTheme.typography.bodyMedium)
-                            Text("默认开启。先判断是否该接话，不通过完全沉默；判断失败也沉默。", style = MaterialTheme.typography.bodySmall,
+                            Text("默认开启。先判断是否该接话；冷清群（最近 15 分钟人类文本消息不超过 5 条）必回，判断超时、解析失败或调用异常时只要 provider 可用也会兜底回复，仅无可用 provider/Key 时沉默；非冷清才按判断结果决定；空消息、纯图片/纯表情跳过。", style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(
@@ -169,7 +169,7 @@ private fun SessionEditDialog(
                         GroupParticipationRule.hourlyLabel(hourlyLimit),
                         GroupParticipationRule.HOURLY_OPTIONS.map { it.toString() to GroupParticipationRule.hourlyLabel(it) },
                     ) { value -> hourlyLimit = value?.toIntOrNull() ?: GroupParticipationRule.DEFAULT_HOURLY_LIMIT }
-                    Text("上限只防失控，不参与“是否接话”判断；判断通过且未超限才回复，超限沉默。不主动发起话题/问候/续聊。",
+                    Text("本上限只防失控；每小时上限为软上限，超过后会更谨慎、思考更强、回复间隔更长，但仍会回复，不作为沉默理由。判断通过且未触发冷却才回复；冷清时必回并豁免冷却；不主动发起话题/问候/续聊。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Text("保存即时生效（会话服务、人格、模型由 AstrBot API 热更新；群聊智能参与由插件即时读取）。",

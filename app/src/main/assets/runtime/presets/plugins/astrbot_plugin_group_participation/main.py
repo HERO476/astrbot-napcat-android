@@ -1,8 +1,12 @@
 """群聊「智能参与」插件：先判断是否该接话，再决定是否进入正常 LLM 回复。
 
 - 默认所有群聊启用智能参与；可在 App「聊天设置」中按群关闭（仅@回复）。
-- 未 @ 的群消息先调用一次结构化 JSON 判断（默认沉默）；失败/超时/解析异常一律沉默。
-- 判断通过后按群检查冷却与每小时上限（仅防失控兜底），通过才唤醒正常 LLM 管线。
+- 未 @ 的群消息先调用一次结构化 JSON 判断；冷清群（最近 15 分钟人类文本消息
+  不超过 5 条）即使判断返回 reply=false 或判断超时/解析失败/调用异常，只要
+  provider 可用也进入回复流程；仅无可用 provider/Key 时沉默并记录日志。
+- 每小时上限为软上限：默认 30，达到后提高判断谨慎度、思考强度与回复间隔，
+  仍允许回复，不以配额作为沉默理由；回复冷却仍作为兜底，但冷清必回豁免冷却。
+- 回复前至少按中等思考强度处理；超过软上限时提升到高思考强度。
 - 只响应收到的群消息，不主动发起话题、问候或续聊。
 """
 import asyncio
@@ -26,6 +30,15 @@ CONFIDENCE_THRESHOLD = 0.65
 MAX_MESSAGE_CHARS = 2000
 MAX_RESPONSE_CHARS = 4000
 
+COLD_WINDOW_SECONDS = 15 * 60
+COLD_GROUP_MAX_HUMAN_MESSAGES = 5
+BASE_THINKING_LEVEL = "medium"
+COLD_THINKING_LEVEL = "medium"
+OVER_LIMIT_THINKING_LEVEL = "high"
+BASE_REPLY_INTERVAL_SECONDS = 0.3
+COLD_REPLY_INTERVAL_SECONDS = 1.0
+OVER_LIMIT_REPLY_INTERVAL_SECONDS = 1.8
+
 JUDGE_SYSTEM_PROMPT = """你是群聊消息的「是否接话」判断器，只判断机器人是否应当回复刚收到的这条群聊消息。
 必须严格遵守：
 1. 默认沉默，reply=false。只有消息明确在叫机器人、直接向机器人提问/请求帮助，或机器人能自然接上这句话时才 reply=true。
@@ -35,6 +48,186 @@ JUDGE_SYSTEM_PROMPT = """你是群聊消息的「是否接话」判断器，只�
 5. 只输出一个 JSON 对象，不要 Markdown、代码块或任何额外解释：
 {"reply": true 或 false, "confidence": 0到1的小数, "reason": "不超过20字的原因"}
 6. 不确定时一律 reply=false，confidence 不要虚高。"""
+
+JUDGE_CAUTION_APPEND = """补充谨慎要求：本群本小时回复数已达到软上限。请比平时更谨慎地判断是否接话，只有明确值得回复时才 reply=true，confidence 按实际判断填写，不要因为配额而改变 JSON 输出格式。"""
+
+THINKING_PROMPT_MEDIUM = """[群聊思考策略] 请先认真思考再回答：至少按中等思考强度处理，先理解当前群聊上下文和对方意图，再给出具体、有依据、有分寸的回答；不要敷衍，不要只回一两个字或空泛应付。"""
+
+THINKING_PROMPT_HIGH = """[群聊思考策略] 本群本小时互动已超过软上限：请按高思考强度处理，先充分梳理上下文、对方意图和可能的误解，再给出谨慎、具体且有帮助的回答；避免冲动回复和敷衍应付。"""
+
+_PLACEHOLDER_RE = re.compile(
+    r"\[(?:图片|表情(?::[^\]]*)?|动画表情|商城表情|超级表情|CQ:[^\]]*|At:[^\]]*|"
+    r"引用消息(?::[^\]]*)?|回复消息(?::[^\]]*)?|转发消息|合并转发|视频|语音|文件|红包|卡片|位置|分享|音乐|小程序)\]"
+)
+
+
+def _meaningful_text(raw) -> str:
+    text = str(raw or "")
+    text = _PLACEHOLDER_RE.sub(" ", text)
+    text = re.sub(r"\[CQ:[^\]]*\]", " ", text)
+    text = text.replace("\u200b", "").strip()
+    if not text:
+        return ""
+    if any(ch.isalnum() for ch in text):
+        return text
+    return ""
+
+
+def _component_text(component) -> str:
+    try:
+        if isinstance(component, dict):
+            ctype = component.get("type", "")
+            lower = str(ctype or "").lower()
+            if lower in ("plain", "text", "str"):
+                data = component.get("data")
+                if isinstance(data, dict):
+                    return str(data.get("text", "") or "")
+                return str(component.get("text", "") or "")
+            return ""
+        ctype = getattr(component, "type", "")
+        name = getattr(ctype, "name", None) or getattr(ctype, "value", None) or str(ctype)
+        lower = str(name).lower()
+        if lower in ("plain", "text", "str"):
+            return str(getattr(component, "text", "") or "")
+        if hasattr(component, "text") and not any(
+            hasattr(component, attr) for attr in ("file", "qq", "url", "message_str")
+        ):
+            return str(getattr(component, "text", "") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _event_messages(event):
+    try:
+        getter = getattr(event, "get_messages", None)
+        if callable(getter):
+            msgs = getter()
+            if isinstance(msgs, (list, tuple)) and msgs:
+                return list(msgs)
+    except Exception:
+        pass
+    try:
+        msgs = getattr(event, "messages", None)
+        if isinstance(msgs, (list, tuple)) and msgs:
+            return list(msgs)
+    except Exception:
+        pass
+    return []
+
+
+def _extract_human_text(event) -> str:
+    messages = _event_messages(event)
+    if messages:
+        parts = []
+        for component in messages:
+            piece = _component_text(component)
+            if piece:
+                parts.append(piece)
+        return _meaningful_text(" ".join(parts))
+    return _meaningful_text(getattr(event, "message_str", "") or "")
+
+
+def _event_sender_id(event) -> str:
+    try:
+        getter = getattr(event, "get_sender_id", None)
+        if callable(getter):
+            return str(getter() or "").strip()
+    except Exception:
+        pass
+    return str(getattr(event, "sender_id", "") or "").strip()
+
+
+def _event_self_id(event) -> str:
+    try:
+        getter = getattr(event, "get_self_id", None)
+        if callable(getter):
+            return str(getter() or "").strip()
+    except Exception:
+        pass
+    return str(getattr(event, "self_id", "") or "").strip()
+
+
+def _event_sender_name(event) -> str:
+    try:
+        getter = getattr(event, "get_sender_name", None)
+        if callable(getter):
+            name = str(getter() or "").strip()
+            if name:
+                return name[:80]
+    except Exception:
+        pass
+    return str(getattr(event, "sender_name", "") or "").strip()[:80]
+
+
+def _get_event_extra(event, key: str, default=None):
+    try:
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                value = getter(key, default)
+            except TypeError:
+                value = getter(key)
+            if value is not None:
+                return value
+    except Exception:
+        pass
+    extras = getattr(event, "extras", None)
+    if isinstance(extras, dict) and key in extras:
+        return extras.get(key)
+    return getattr(event, key, default)
+
+
+def _set_event_extra(event, key: str, value) -> None:
+    try:
+        setter = getattr(event, "set_extra", None)
+        if callable(setter):
+            setter(key, value)
+            return
+    except Exception:
+        pass
+    try:
+        extras = getattr(event, "extras", None)
+        if isinstance(extras, dict):
+            extras[key] = value
+            return
+    except Exception:
+        pass
+    try:
+        setattr(event, key, value)
+    except Exception:
+        pass
+
+
+def _is_bot_or_system_event(event) -> bool:
+    try:
+        if bool(getattr(event, "is_system", False)) or bool(getattr(event, "system", False)):
+            return True
+        if bool(_get_event_extra(event, "is_system", False)) or bool(_get_event_extra(event, "system", False)):
+            return True
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if raw is not None:
+            if isinstance(raw, dict):
+                raw_type = raw.get("message_type") or raw.get("post_type")
+            else:
+                raw_type = getattr(raw, "message_type", None) or getattr(raw, "post_type", None)
+            if str(raw_type or "").strip().lower() in ("notice", "system", "event"):
+                return True
+        sender = _event_sender_id(event)
+        if sender in ("0", "10000"):
+            return True
+        self_id = _event_self_id(event)
+        if sender and self_id and sender == self_id:
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def _event_is_human_text(event) -> bool:
+    if _is_bot_or_system_event(event):
+        return False
+    return bool(_extract_human_text(event))
 
 
 def _parse_decision(text: str):
@@ -72,6 +265,24 @@ def _parse_decision(text: str):
         return None
     reason = str(obj.get("reason", ""))[:120]
     return {"reply": reply, "confidence": confidence, "reason": reason}
+
+
+def build_reply_plan(cold: bool, over_limit: bool) -> dict:
+    thinking = OVER_LIMIT_THINKING_LEVEL if over_limit else (
+        COLD_THINKING_LEVEL if cold else BASE_THINKING_LEVEL
+    )
+    interval = BASE_REPLY_INTERVAL_SECONDS
+    if cold:
+        interval = max(interval, COLD_REPLY_INTERVAL_SECONDS)
+    if over_limit:
+        interval = max(interval, OVER_LIMIT_REPLY_INTERVAL_SECONDS)
+    return {
+        "cold": bool(cold),
+        "over_limit": bool(over_limit),
+        "thinking_level": thinking,
+        "judge_caution": "high" if over_limit else "normal",
+        "reply_interval_seconds": interval,
+    }
 
 
 class _SettingsStore:
@@ -120,6 +331,13 @@ class _SettingsStore:
 SETTINGS = _SettingsStore()
 
 
+def _activity_state_path() -> Path:
+    try:
+        return STATE_PATH.with_name(STATE_PATH.stem + "_activity.json")
+    except Exception:
+        return STATE_PATH
+
+
 class GroupParticipationFilter(filter.CustomFilter):
     plugin = None
 
@@ -133,12 +351,31 @@ class GroupParticipationFilter(filter.CustomFilter):
             if event.is_private_chat():
                 return False
             if getattr(event, "is_at_or_wake_command", False):
-                # @ / wake prefix uses AstrBot's normal pipeline.
+                # @ / wake prefix / quoted reply uses AstrBot's normal pipeline.
                 return False
-            text = (getattr(event, "message_str", "") or "").strip()
-            if not text:
+            if not _event_is_human_text(event):
                 return False
             return SETTINGS.rule(event.unified_msg_origin)["mode"] == "smart"
+        except Exception:
+            return False
+
+
+class GroupActivityFilter(filter.CustomFilter):
+    """Records every human text group message exactly once without double-waking smart replies."""
+
+    def __init__(self, raise_error: bool = True, **kwargs):
+        super().__init__(raise_error=raise_error)
+
+    def filter(self, event, cfg) -> bool:
+        try:
+            if event.is_private_chat():
+                return False
+            if not _event_is_human_text(event):
+                return False
+            if getattr(event, "is_at_or_wake_command", False):
+                return True
+            # Smart non-@ ordinary messages are recorded by smart_group_gate after cold evaluation.
+            return SETTINGS.rule(event.unified_msg_origin)["mode"] != "smart"
         except Exception:
             return False
 
@@ -148,24 +385,99 @@ class GroupParticipation(Star):
         super().__init__(context)
         GroupParticipationFilter.plugin = self
         self._state_lock = asyncio.Lock()
+        self._activity_lock = asyncio.Lock()
         self._state = self._load_state()
+        self._activity = self._load_activity()
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    @filter.custom_filter(GroupActivityFilter)
+    async def track_group_activity(self, event):
+        try:
+            await self._record_human_message(event)
+            if not getattr(event, "is_at_or_wake_command", False):
+                event.stop_event()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info(f"[group_participation] activity skipped on error: {type(exc).__name__}")
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     @filter.custom_filter(GroupParticipationFilter)
     async def smart_group_gate(self, event):
         try:
-            decision = await self._judge(event)
-            if not decision:
+            if event.is_private_chat() or getattr(event, "is_at_or_wake_command", False):
+                return
+            if not _event_is_human_text(event):
                 event.stop_event()
                 return
-            if not await self._allow_by_guard(event.unified_msg_origin):
+            cold = await self._is_cold_group_and_record(event)
+            decision = None
+            try:
+                decision = await self._judge(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.info(f"[group_participation] judge raised, staying as failed: {type(exc).__name__}")
+                decision = None
+            if decision is None:
+                if not cold:
+                    event.stop_event()
+                    return
+                provider_available_hint = _get_event_extra(event, "_gp_judge_provider_available", None)
+                if provider_available_hint is None:
+                    provider_available = await self._has_judge_provider(event)
+                else:
+                    provider_available = bool(provider_available_hint)
+                if not provider_available:
+                    logger.info("[group_participation] cold group has no judge provider, staying silent")
+                    event.stop_event()
+                    return
+                decision = {
+                    "reply": True,
+                    "confidence": 0.0,
+                    "reason": "cold_group_fallback",
+                    "technical_failure": True,
+                }
+                logger.info("[group_participation] cold group judge failed, using fallback reply")
+            judge_passed = (
+                decision.get("reply") is True
+                and decision.get("confidence", 0.0) >= CONFIDENCE_THRESHOLD
+            )
+            if not cold and not judge_passed:
+                logger.info("[group_participation] judge declined, staying silent")
                 event.stop_event()
                 return
+            guard = await self._allow_by_guard_result(event.unified_msg_origin, bypass_cooldown=cold)
+            if not guard.get("allowed", False):
+                event.stop_event()
+                return
+            over_limit = bool(guard.get("over_limit", False))
+            plan = build_reply_plan(cold=cold, over_limit=over_limit)
+            await self._wait_reply_interval(plan["reply_interval_seconds"])
+            effective = dict(decision)
+            effective.update(
+                {
+                    "reply": True,
+                    "cold": bool(cold),
+                    "over_limit": bool(over_limit),
+                    "forced_cold": bool(cold and not judge_passed),
+                    "judge_fallback": bool(decision.get("technical_failure", False)),
+                    "cooldown_exempted": bool(guard.get("cooldown_exempted", False)),
+                    "judge_reply": decision.get("reply"),
+                    "judge_confidence": decision.get("confidence"),
+                    "thinking_level": plan["thinking_level"],
+                    "judge_caution": plan["judge_caution"],
+                    "reply_interval_seconds": plan["reply_interval_seconds"],
+                }
+            )
             # Let AstrBot's normal LLM stage build the formal reply with the current persona,
             # provider, conversation history and session rules.
+            event.set_extra("group_participation_decision", effective)
+            event.set_extra("group_participation_reply_plan", plan)
+            event.set_extra("group_participation_guard", guard)
+            event.set_extra("group_participation_thinking_level", plan["thinking_level"])
             event.is_at_or_wake_command = True
             event.is_wake = True
-            event.set_extra("group_participation_decision", decision)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -221,24 +533,33 @@ class GroupParticipation(Star):
         except Exception:
             return ""
 
+    async def _has_judge_provider(self, event) -> bool:
+        try:
+            rule = SETTINGS.rule(event.unified_msg_origin)
+            return await self._judge_provider(event, rule["judge_provider_id"]) is not None
+        except Exception:
+            return False
+
     async def _judge(self, event):
-        text = (getattr(event, "message_str", "") or "").strip()
+        text = _extract_human_text(event)
         if not text:
             return None
         rule = SETTINGS.rule(event.unified_msg_origin)
         provider = await self._judge_provider(event, rule["judge_provider_id"])
+        _set_event_extra(event, "_gp_judge_provider_available", provider is not None)
         if provider is None:
+            logger.info("[group_participation] judge provider unavailable, staying silent")
             return None
-        sender = ""
-        try:
-            sender = str(event.get_sender_name() or event.get_sender_id() or "")[:80]
-        except Exception:
-            sender = ""
+        sender = _event_sender_name(event) or _event_sender_id(event)
         history = await self._current_group_history(event)
+        over_limit = self._over_limit_preview(event.unified_msg_origin)
+        system_prompt = JUDGE_SYSTEM_PROMPT
+        if over_limit:
+            system_prompt = JUDGE_SYSTEM_PROMPT + "\n" + JUDGE_CAUTION_APPEND
         prompt = (
             f"当前群 UMO: {event.unified_msg_origin}\n"
             f"当前群最近上下文（仅此群，禁止引用其他群或私聊）:\n{history or '（无）'}\n"
-            f"机器人QQ: {event.get_self_id()}\n"
+            f"机器人QQ: {_event_self_id(event)}\n"
             f"发送者: {sender}\n"
             f"群消息: {text[:MAX_MESSAGE_CHARS]}\n"
             "只输出 JSON："
@@ -248,7 +569,7 @@ class GroupParticipation(Star):
                 response = await asyncio.wait_for(
                     provider.text_chat(
                         prompt=prompt,
-                        system_prompt=JUDGE_SYSTEM_PROMPT,
+                        system_prompt=system_prompt,
                         contexts=[],
                         temperature=0.0,
                         max_tokens=160,
@@ -259,7 +580,7 @@ class GroupParticipation(Star):
                 response = await asyncio.wait_for(
                     provider.text_chat(
                         prompt=prompt,
-                        system_prompt=JUDGE_SYSTEM_PROMPT,
+                        system_prompt=system_prompt,
                         contexts=[],
                     ),
                     timeout=JUDGE_TIMEOUT_SECONDS,
@@ -270,11 +591,24 @@ class GroupParticipation(Star):
         except Exception as exc:
             logger.info(f"[group_participation] judge failed, staying silent: {type(exc).__name__}")
             return None
-        if not data or data["reply"] is not True:
-            return None
-        if data["confidence"] < CONFIDENCE_THRESHOLD:
+        if not data:
+            logger.info("[group_participation] judge parse failed, staying silent")
             return None
         return data
+
+    @filter.on_llm_request()
+    async def apply_group_thinking_policy(self, event, req):
+        try:
+            plan = _get_event_extra(event, "group_participation_reply_plan")
+            if not isinstance(plan, dict):
+                return
+            level = plan.get("thinking_level", BASE_THINKING_LEVEL)
+            instruction = THINKING_PROMPT_HIGH if level == "high" else THINKING_PROMPT_MEDIUM
+            current = getattr(req, "system_prompt", "") or ""
+            if instruction.strip() not in current:
+                req.system_prompt = (current + "\n\n" + instruction).strip()
+        except Exception as exc:
+            logger.info(f"[group_participation] thinking policy skipped: {type(exc).__name__}")
 
     def _load_state(self):
         try:
@@ -295,7 +629,93 @@ class GroupParticipation(Star):
         except Exception:
             pass
 
-    async def _allow_by_guard(self, umo: str) -> bool:
+    def _load_activity(self):
+        path = _activity_state_path()
+        try:
+            if path.is_file() and path.stat().st_size <= 2 * 1024 * 1024:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k): v for k, v in raw.items() if isinstance(v, list)}
+        except Exception:
+            pass
+        return {}
+
+    def _save_activity(self):
+        try:
+            path = _activity_state_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._activity, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _recent_activity_times(self, umo: str, now: float):
+        raw = self._activity.get(umo, [])
+        if not isinstance(raw, list):
+            return []
+        return [
+            t for t in raw
+            if isinstance(t, (int, float))
+            and now - COLD_WINDOW_SECONDS < t <= now + 60
+        ]
+
+    def _recent_human_text_count(self, umo: str, now: float = None) -> int:
+        return len(self._recent_activity_times(umo, time.time() if now is None else now))
+
+    def _is_cold_group(self, umo: str, now: float = None) -> bool:
+        return self._recent_human_text_count(umo, now) <= COLD_GROUP_MAX_HUMAN_MESSAGES
+
+    async def _record_human_message(self, event, now: float = None) -> bool:
+        if not _event_is_human_text(event):
+            return False
+        if bool(_get_event_extra(event, "_gp_activity_recorded", False)):
+            return False
+        async with self._activity_lock:
+            if bool(_get_event_extra(event, "_gp_activity_recorded", False)):
+                return False
+            umo = event.unified_msg_origin
+            stamp = time.time() if now is None else now
+            times = self._recent_activity_times(umo, stamp)
+            times.append(stamp)
+            self._activity[umo] = times
+            self._save_activity()
+            _set_event_extra(event, "_gp_activity_recorded", True)
+            return True
+
+    async def _is_cold_group_and_record(self, event, now: float = None) -> bool:
+        stamp = time.time() if now is None else now
+        async with self._activity_lock:
+            umo = event.unified_msg_origin
+            times = self._recent_activity_times(umo, stamp)
+            cold = len(times) <= COLD_GROUP_MAX_HUMAN_MESSAGES
+            already_recorded = bool(_get_event_extra(event, "_gp_activity_recorded", False))
+            if not already_recorded and _event_is_human_text(event):
+                times.append(stamp)
+                self._activity[umo] = times
+                self._save_activity()
+                _set_event_extra(event, "_gp_activity_recorded", True)
+            else:
+                self._activity[umo] = times
+            return cold
+
+    def _over_limit_preview(self, umo: str) -> bool:
+        rule = SETTINGS.rule(umo)
+        limit = rule["hourly_limit"]
+        if limit <= 0:
+            return False
+        now = time.time()
+        raw = self._state.get(umo, [])
+        if not isinstance(raw, list):
+            return False
+        times = [t for t in raw if isinstance(t, (int, float)) and now - 3600 < t <= now + 60]
+        return len(times) >= limit
+
+    async def _wait_reply_interval(self, seconds: float) -> None:
+        if seconds and seconds > 0:
+            await asyncio.sleep(seconds)
+
+    async def _allow_by_guard_result(self, umo: str, bypass_cooldown: bool = False) -> dict:
         rule = SETTINGS.rule(umo)
         limit = rule["hourly_limit"]
         cooldown = rule["cooldown_seconds"]
@@ -303,15 +723,34 @@ class GroupParticipation(Star):
             now = time.time()
             raw = self._state.get(umo, [])
             times = [t for t in raw if isinstance(t, (int, float)) and now - 3600 < t <= now + 60]
-            if cooldown > 0 and times and now - max(times) < cooldown:
+            over_limit = bool(limit > 0 and len(times) >= limit)
+            cooldown_would_block = bool(cooldown > 0 and times and now - max(times) < cooldown)
+            cooldown_blocked = bool(cooldown_would_block and not bypass_cooldown)
+            if cooldown_blocked:
                 self._state[umo] = times
                 self._save_state()
-                return False
-            if limit > 0 and len(times) >= limit:
-                self._state[umo] = times
-                self._save_state()
-                return False
+                return {
+                    "allowed": False,
+                    "over_limit": over_limit,
+                    "count_before": len(times),
+                    "count_after": len(times),
+                    "limit": limit,
+                    "cooldown_blocked": True,
+                    "cooldown_exempted": False,
+                }
             times.append(now)
             self._state[umo] = times
             self._save_state()
-            return True
+            return {
+                "allowed": True,
+                "over_limit": over_limit,
+                "count_before": len(times) - 1,
+                "count_after": len(times),
+                "limit": limit,
+                "cooldown_blocked": False,
+                "cooldown_exempted": bool(cooldown_would_block and bypass_cooldown),
+            }
+
+    async def _allow_by_guard(self, umo: str, bypass_cooldown: bool = False) -> bool:
+        result = await self._allow_by_guard_result(umo, bypass_cooldown=bypass_cooldown)
+        return bool(result.get("allowed", False))
