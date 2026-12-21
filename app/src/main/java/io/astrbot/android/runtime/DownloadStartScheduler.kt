@@ -25,6 +25,7 @@ internal class DownloadStartScheduler(
         val publishReady: (PendingApkUpdate) -> Unit,
         val resolveSource: suspend (PendingApkUpdate) -> PendingApkUpdate,
         val enqueue: (PendingApkUpdate) -> Unit,
+        val onAborted: (PendingApkUpdate, String) -> Unit = { _, _ -> },
     )
 
     private val lock = Any()
@@ -32,12 +33,20 @@ internal class DownloadStartScheduler(
 
     fun start(pending: PendingApkUpdate, hooks: Hooks) = startInternal(pending, hooks, allowReschedule = true)
 
+    fun hasActiveAttempt(version: String, attemptId: String): Boolean {
+        val prefix = "$version#"
+        return gates.entries.any { (key, gate) ->
+            gate.get() && if (attemptId.isNotBlank()) key == prefix + attemptId else key.startsWith(prefix)
+        }
+    }
+
     private fun startInternal(pending: PendingApkUpdate, hooks: Hooks, allowReschedule: Boolean) {
         synchronized(lock) {
             val current = hooks.readRecord()
             if (current != null && sameAttempt(current, pending)) {
                 if (current.ready) {
                     if (hooks.isReadyValid(current)) hooks.publishReady(current)
+                    else hooks.onAborted(pending, "已下载的安装包校验信息失效，请重新下载")
                     return
                 }
                 if (current.downloadId > 0L) return
@@ -54,6 +63,7 @@ internal class DownloadStartScheduler(
             }
         }
         scope.launch {
+            var abortedMessage: String? = null
             try {
                 val selected = hooks.resolveSource(pending)
                 synchronized(lock) {
@@ -62,16 +72,22 @@ internal class DownloadStartScheduler(
                     if (hooks.currentState().phase == ApkUpdatePhase.FAILED) return@launch
                     if (current.ready) {
                         if (hooks.isReadyValid(current)) hooks.publishReady(current)
+                        else abortedMessage = "已下载的安装包校验信息失效，请重新下载"
                         return@launch
                     }
                     if (current.downloadId > 0L) return@launch
                     hooks.enqueue(selected)
                 }
+            } catch (cancellation: kotlinx.coroutines.CancellationException) {
+                throw cancellation
+            } catch (t: Throwable) {
+                abortedMessage = "无法开始下载更新包：${t.message ?: t.javaClass.simpleName}，请重试"
             } finally {
                 synchronized(lock) {
                     gate.set(false)
                     if (gates[key] === gate) gates.remove(key)
                 }
+                abortedMessage?.let { message -> hooks.onAborted(pending, message) }
                 if (allowReschedule) rescheduleIfStuck(hooks)
             }
         }

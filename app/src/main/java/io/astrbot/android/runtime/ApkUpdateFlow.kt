@@ -48,6 +48,7 @@ internal class ApkUpdateFlow(
     private val lock: Any = Any(),
     private val discard: (PendingApkUpdate) -> Unit = {},
     private val clearRecord: () -> Unit = {},
+    private val newAttemptId: (PendingApkUpdate) -> String = { it.attemptId },
 ) {
     companion object {
         const val PERMISSION_MESSAGE = "需要允许「伴星」安装未知应用，授权后将开始下载"
@@ -73,6 +74,7 @@ internal class ApkUpdateFlow(
                 permissionPromptNonce = nonce,
                 permissionHint = "",
                 sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                attemptId = record.attemptId,
             ),
         )
     }
@@ -94,6 +96,7 @@ internal class ApkUpdateFlow(
                 permissionPromptNonce = currentState().permissionPromptNonce,
                 permissionHint = "",
                 sourceLabel = label,
+                attemptId = record.attemptId,
             ),
         )
     }
@@ -128,10 +131,20 @@ internal class ApkUpdateFlow(
             publishReady(existing, "安装包已下载并通过校验，点击「立即安装」继续")
             return true
         }
+        // A fresh user retry must never inherit a stale DownloadManager id/path/verified fields.
+        if (existing != null) discard(existing)
         val pending = record.copy(
-            downloadId = existing?.downloadId ?: -1L,
-            apkPath = existing?.apkPath.orEmpty(),
+            downloadId = -1L,
+            apkPath = "",
             ready = false,
+            verifiedSize = 0L,
+            verifiedMtime = 0L,
+            verifiedSha = "",
+            selectedUrl = "",
+            sourceKind = UpdateDownloadSourceKind.DIRECT.id,
+            sourceLabel = "",
+            mirrorRetryDone = false,
+            lastSpeedBytesPerSec = 0L,
         )
         if (!writeRecord(pending)) {
             fail("无法保存更新记录，请重试", pending.version, pending.sha256)
@@ -165,6 +178,7 @@ internal class ApkUpdateFlow(
                         permissionPromptNonce = current.permissionPromptNonce,
                         permissionHint = current.permissionHint,
                         sourceLabel = (record?.sourceLabel ?: current.sourceLabel).ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                        attemptId = record?.attemptId ?: current.attemptId,
                     ),
                 )
             }
@@ -179,6 +193,7 @@ internal class ApkUpdateFlow(
                         message = "已获得安装权限，请点击「立即更新」",
                         permissionGranted = true,
                         permissionPromptNonce = current.permissionPromptNonce,
+                        attemptId = current.attemptId,
                     ),
                 )
             }
@@ -218,6 +233,7 @@ internal class ApkUpdateFlow(
                         permissionGranted = canInstall(),
                         permissionPromptNonce = current.permissionPromptNonce,
                         sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                        attemptId = record.attemptId,
                     ),
                 )
             } else {
@@ -270,6 +286,7 @@ internal class ApkUpdateFlow(
                 message = "已取消下载，可点击「重试下载」重新开始",
                 error = "已取消下载",
                 expectedSha256 = record?.sha256 ?: current.expectedSha256,
+                attemptId = current.attemptId.ifBlank { record?.attemptId.orEmpty() },
             ),
         )
     }
@@ -284,8 +301,20 @@ internal class ApkUpdateFlow(
         version: String,
         sha256: String,
         allowMirrorRetry: Boolean = true,
+        expectedAttemptId: String = "",
+        expectedDownloadId: Long = 0L,
     ): Boolean = synchronized(lock) {
         val record = readRecord()
+        // Ignore late callbacks from an older attempt/task so they can never kill a fresh retry.
+        val scoped = expectedAttemptId.isNotBlank() || expectedDownloadId > 0L
+        if (scoped) {
+            val matches = if (record != null) {
+                matchesExpectedAttempt(record, expectedAttemptId, expectedDownloadId)
+            } else {
+                expectedAttemptId.isNotBlank() && currentState().attemptId == expectedAttemptId
+            }
+            if (!matches) return false
+        }
         val canRetry = allowMirrorRetry && record != null &&
             UpdateDownloadAccelerationPolicy.canRetryDirect(
                 sourceKind = record.sourceKind,
@@ -295,6 +324,7 @@ internal class ApkUpdateFlow(
         if (record != null && canRetry) {
             discard(record)
             val retry = record.copy(
+                attemptId = newAttemptId(record).ifBlank { record.attemptId },
                 selectedUrl = record.url,
                 sourceKind = UpdateDownloadSourceKind.DIRECT.id,
                 sourceLabel = UpdateDownloadSourceKind.DIRECT.label,
@@ -315,7 +345,16 @@ internal class ApkUpdateFlow(
             enqueue(retry)
             return true
         }
+        // Terminal failure: always remove the old task/file before reporting a retryable FAILED state.
+        if (record != null) discard(record)
         fail(message, version.ifBlank { record?.version.orEmpty() }, sha256.ifBlank { record?.sha256.orEmpty() })
         false
+    }
+
+    private fun matchesExpectedAttempt(record: PendingApkUpdate?, attemptId: String, downloadId: Long): Boolean {
+        if (record == null) return false
+        if (attemptId.isNotBlank() && record.attemptId != attemptId) return false
+        if (downloadId > 0L && record.downloadId != downloadId) return false
+        return true
     }
 }
