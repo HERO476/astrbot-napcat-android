@@ -102,7 +102,7 @@ private fun CompanionRoot(activity: MainActivity) {
     var queuedNext by remember { mutableStateOf<String?>(null) }
     var queuedRequest by remember { mutableStateOf<String?>(null) }
 
-    val providerRepo = remember { CompanionProviderRepository(context) }
+    val providerRepo = remember { CompanionProviderRepository.shared(context) }
     val personaRepo = remember { CompanionPersonaRepository(context) }
     val updateRepo = remember { CompanionUpdateRuntime.repository(context) }
     val providerState by providerRepo.snapshot.collectAsStateWithLifecycle()

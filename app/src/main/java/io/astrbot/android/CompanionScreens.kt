@@ -45,10 +45,9 @@ import io.astrbot.android.core.ProcessState
 import io.astrbot.android.core.UpdateDownloadBackgroundPolicy
 import io.astrbot.android.core.ServiceId
 import io.astrbot.android.runtime.*
-import kotlinx.coroutines.CancellationException
+import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -106,81 +105,95 @@ internal fun AiScreen(
     var busy by remember { mutableStateOf(false) }
     var selectedModelId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingModelId by rememberSaveable { mutableStateOf<String?>(null) }
-    var addingModelSourceId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingModelId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showAddModelFlow by rememberSaveable { mutableStateOf(false) }
     var editingKeySourceId by rememberSaveable { mutableStateOf<String?>(null) }
     var addingSource by rememberSaveable { mutableStateOf(false) }
-    var autoProgress by remember { mutableStateOf(AiModelAutoTestProgress()) }
-    val autoTester = remember(repo) {
-        AiModelAutoTester(
-            testOne = { model ->
-                try {
-                    repo.testConnection(model.id)
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (t: Throwable) {
-                    ProviderTestResult(false, "连通测试失败：${t.message ?: t.javaClass.simpleName}")
-                        .also { repo.recordTestResult(model.id, it) }
-                }
-            },
-            labelOf = { model ->
-                val sourceName = repo.snapshot.value.sources.firstOrNull { it.id == model.sourceId }
-                    ?.provider?.takeIf { it.isNotBlank() } ?: model.sourceId
-                "$sourceName · ${model.model.ifBlank { model.id }}"
-            },
-            onProgress = { autoProgress = it },
-        )
-    }
+    val autoProgress by repo.autoTestProgress.collectAsStateWithLifecycle()
+    val groups = remember(snapshot) { visibleAiGroups(snapshot) }
+    val visibleModels = remember(snapshot) { groups.flatMap { it.models } }
+    val catalogProviders = remember(snapshot) { repo.catalogProviders() }
 
-    LaunchedEffect(autoTester) {
+    LaunchedEffect(Unit) {
+        // Background auto-testing is app-level; the page only refreshes/display persisted results.
         runCatching { repo.refresh() }
-        // Collect snapshot updates (page load + refresh + each persisted result) and run untested models serially.
-        repo.snapshot.collect { current ->
-            autoTester.runAuto(current.models, current.testResults.keys)
-        }
     }
 
     val sourceList: @Composable () -> Unit = {
-        if (snapshot.sources.isEmpty()) {
-            ManagerSection("AI 接入") {
-                Text("尚未加载来源。请点击刷新；若仍未出现，请确认应用资产完整。", style = MaterialTheme.typography.bodySmall)
+        if (groups.isEmpty()) {
+            ManagerSection("AI 模型") {
+                Text("尚未添加模型", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "当前页面只展示已添加/已配置的模型，不展示全部可选提供商。点击下方「添加模型」，先选择提供商，再选择或输入模型；配置 API Key 并启用后会自动加入连通测试队列。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ManagerActionButton(
+                    "添加模型",
+                    { showAddModelFlow = true },
+                    Modifier.fillMaxWidth(),
+                    ActionTone.PRIMARY,
+                    enabled = !busy,
+                )
             }
-        }
-        snapshot.sources.forEach { source ->
-            val models = snapshot.models.filter { it.sourceId == source.id }
-            ManagerSection("${source.provider.ifBlank { source.id }} · ${source.id}") {
-                Text("${source.type} · ${source.apiBase}", style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("超时 ${source.timeout}s · 代理 ${source.proxy.ifBlank { "默认" }}",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("API Key：${repo.maskedKey(source.id)}", Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodyMedium)
-                    TouchTextButton(onClick = { editingKeySourceId = source.id }, enabled = !busy) { Text("设置 Key") }
-                }
-                if (models.isEmpty()) {
-                    Text("该来源下暂无模型", style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                models.forEach { model ->
-                    val selected = expanded && selectedModelId == model.id
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth().then(
-                            if (expanded) Modifier.clickable(enabled = !busy) { selectedModelId = model.id } else Modifier,
-                        ),
-                    ) {
-                        Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(model.model.ifBlank { model.id }, style = MaterialTheme.typography.titleSmall)
-                                    Text(model.id, style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                if (expanded) {
-                                    Text(if (model.enable) "已启用" else "已停用", style = MaterialTheme.typography.labelSmall,
-                                        color = if (model.enable) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant)
-                                } else {
+        } else {
+            groups.forEach { group ->
+                val source = group.source
+                ManagerSection("${source.provider.ifBlank { source.id }}（${group.models.size} 个模型）") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(source.provider.ifBlank { source.id }, style = MaterialTheme.typography.titleMedium)
+                            Text("${source.id} · ${providerTypeLabel(source.type)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = if (group.keyConfigured) Color(0xFFDDF6EC) else MaterialTheme.colorScheme.errorContainer,
+                        ) {
+                            Text(
+                                if (group.keyConfigured) "Key 已配置" else "Key 未配置",
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (group.keyConfigured) Color(0xFF0B6B4F) else MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "API Key：${if (group.keyConfigured) repo.maskedKey(source.id) else "未配置"}",
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TouchTextButton(onClick = { editingKeySourceId = source.id }, enabled = !busy) {
+                            Text(if (group.keyConfigured) "更新 Key" else "设置 Key")
+                        }
+                    }
+                    Text(
+                        "${source.apiBase} · 超时 ${source.timeout}s" +
+                            (source.proxy.takeIf { it.isNotBlank() }?.let { " · 代理 $it" } ?: ""),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    group.models.forEach { model ->
+                        val selected = expanded && selectedModelId == model.id
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth().then(
+                                if (expanded) Modifier.clickable(enabled = !busy) { selectedModelId = model.id } else Modifier,
+                            ),
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(model.model.ifBlank { model.id }, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            "${model.id} · ${if (model.enable) "已启用" else "已停用"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (model.enable) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                     Switch(
                                         checked = model.enable,
                                         enabled = !busy,
@@ -196,26 +209,28 @@ internal fun AiScreen(
                                         },
                                     )
                                 }
-                            }
-                            val testResult = snapshot.testResults[model.id]
-                            if (testResult != null) {
-                                Text(
-                                    (if (testResult.ok) "✓ " else "✗ ") + testResult.message +
-                                        (testResult.latencyMs?.let { "（${it} ms）" } ?: ""),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (testResult.ok) Color(0xFF159B71) else MaterialTheme.colorScheme.error,
-                                )
-                            } else {
-                                val testingNow = autoProgress.running && autoProgress.currentModelId == model.id
-                                Text(
-                                    if (testingNow) "正在测试…" else "尚未测试",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (testingNow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            if (!expanded) {
+                                val testResult = snapshot.testResults[model.id]
+                                if (testResult != null) {
+                                    Text(
+                                        aiTestResultText(testResult),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (testResult.ok) Color(0xFF159B71) else MaterialTheme.colorScheme.error,
+                                    )
+                                } else {
+                                    val testingNow = autoProgress.running && autoProgress.currentModelId == model.id
+                                    Text(
+                                        if (testingNow) "正在测试…" else "尚未测试",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (testingNow) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    TouchTextButton(onClick = { editingModelId = model.id }, enabled = !busy) { Text("编辑") }
+                                    TouchTextButton(
+                                        onClick = {
+                                            if (expanded) selectedModelId = model.id else editingModelId = model.id
+                                        },
+                                        enabled = !busy,
+                                    ) { Text("编辑") }
                                     TouchTextButton(onClick = {
                                         scope.launch {
                                             busy = true
@@ -224,21 +239,15 @@ internal fun AiScreen(
                                             busy = false
                                         }
                                     }, enabled = !busy) { Text("连通测试") }
-                                    TouchTextButton(onClick = {
-                                        scope.launch {
-                                            busy = true
-                                            repo.deleteModel(model.id)
-                                                .onSuccess { onMessage("已删除模型 ${model.id}") }
-                                                .onFailure { onMessage(it.message ?: "删除失败") }
-                                            busy = false
-                                        }
-                                    }, enabled = !busy) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                                    TouchTextButton(
+                                        onClick = { deletingModelId = model.id },
+                                        enabled = !busy,
+                                    ) { Text("删除", color = MaterialTheme.colorScheme.error) }
                                 }
                             }
                         }
                     }
                 }
-                TouchTextButton(onClick = { addingModelSourceId = source.id }, enabled = !busy) { Text("＋ 添加模型") }
             }
         }
     }
@@ -259,16 +268,18 @@ internal fun AiScreen(
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ManagerActionButton("刷新", { scope.launch { runCatching { repo.refresh() } } }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
-                    ManagerActionButton("添加自定义来源", { addingSource = true }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy)
+                    if (groups.isNotEmpty()) {
+                        ManagerActionButton("添加模型", { showAddModelFlow = true }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy)
+                    }
                 }
                 AiAutoTestControls(
                     progress = autoProgress,
-                    enabled = !busy && !autoProgress.running && snapshot.models.isNotEmpty(),
+                    enabled = !busy && !autoProgress.running && visibleModels.isNotEmpty(),
                     onRunManual = {
                         scope.launch {
                             busy = true
                             try {
-                                autoTester.runManual(repo.snapshot.value.models)
+                                repo.runManualAutoTest()
                             } finally {
                                 busy = false
                             }
@@ -281,7 +292,7 @@ internal fun AiScreen(
                 Modifier.weight(0.58f).fillMaxHeight().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                val selected = snapshot.models.firstOrNull { it.id == selectedModelId }
+                val selected = visibleModels.firstOrNull { it.id == selectedModelId }
                 val selectedSource = selected?.let { model -> snapshot.sources.firstOrNull { it.id == model.sourceId } }
                 if (selected == null || selectedSource == null) {
                     ManagerSection("模型详情") {
@@ -317,16 +328,18 @@ internal fun AiScreen(
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton("刷新", { scope.launch { runCatching { repo.refresh() } } }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
-                ManagerActionButton("添加自定义来源", { addingSource = true }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy)
+                if (groups.isNotEmpty()) {
+                    ManagerActionButton("添加模型", { showAddModelFlow = true }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy)
+                }
             }
             AiAutoTestControls(
                 progress = autoProgress,
-                enabled = !busy && !autoProgress.running && snapshot.models.isNotEmpty(),
+                enabled = !busy && !autoProgress.running && visibleModels.isNotEmpty(),
                 onRunManual = {
                     scope.launch {
                         busy = true
                         try {
-                            autoTester.runManual(repo.snapshot.value.models)
+                            repo.runManualAutoTest()
                         } finally {
                             busy = false
                         }
@@ -338,7 +351,7 @@ internal fun AiScreen(
     }
 
     if (!expanded) {
-        val editingModel = snapshot.models.firstOrNull { it.id == editingModelId }
+        val editingModel = visibleModels.firstOrNull { it.id == editingModelId }
         val editingSource = editingModel?.let { m -> snapshot.sources.firstOrNull { it.id == m.sourceId } }
         if (editingModel != null && editingSource != null) {
             ModelEditDialog(
@@ -348,11 +361,60 @@ internal fun AiScreen(
             )
         }
     }
-    val addingSourceObj = snapshot.sources.firstOrNull { it.id == addingModelSourceId }
-    if (addingSourceObj != null) {
-        AddModelDialog(addingSourceObj, repo, onDismiss = { addingModelSourceId = null }, onDone = { msg -> addingModelSourceId = null; onMessage(msg) })
+    val deletingModel = snapshot.models.firstOrNull { it.id == deletingModelId }
+    if (deletingModel != null) {
+        AlertDialog(
+            modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
+            onDismissRequest = { if (!busy) deletingModelId = null },
+            title = { Text("删除模型") },
+            text = { Text("确定删除模型「${deletingModel.id}」？预置模型删除后不会自动恢复。") },
+            confirmButton = {
+                TouchTextButton(enabled = !busy, onClick = {
+                    deletingModelId = null
+                    scope.launch {
+                        busy = true
+                        repo.deleteModel(deletingModel.id)
+                            .onSuccess {
+                                if (selectedModelId == deletingModel.id) selectedModelId = null
+                                if (editingModelId == deletingModel.id) editingModelId = null
+                                onMessage("已删除模型 ${deletingModel.id}")
+                            }
+                            .onFailure { onMessage(it.message ?: "删除失败") }
+                        busy = false
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = { TouchTextButton(onClick = { deletingModelId = null }, enabled = !busy) { Text("取消") } },
+        )
+    }
+    if (showAddModelFlow) {
+        AddModelFlowDialog(
+            repo = repo,
+            snapshot = snapshot,
+            catalogProviders = catalogProviders,
+            onDismiss = { showAddModelFlow = false },
+            onDone = { message ->
+                showAddModelFlow = false
+                onMessage(message)
+            },
+            onMessage = onMessage,
+            onOpenCustomProvider = { addingSource = true },
+            onOpenKey = { sourceId -> editingKeySourceId = sourceId },
+        )
     }
     val keySource = snapshot.sources.firstOrNull { it.id == editingKeySourceId }
+        ?: catalogProviders.firstOrNull { it.id == editingKeySourceId }?.let { entry ->
+            ProviderSourceItem(
+                id = entry.id,
+                provider = entry.provider,
+                type = entry.type,
+                apiBase = entry.apiBase,
+                timeout = 120,
+                proxy = "",
+                preset = entry.preset,
+                extra = JSONObject(),
+            )
+        }
     if (keySource != null) {
         KeyDialog(keySource, repo, onDismiss = { editingKeySourceId = null }, onDone = { msg -> editingKeySourceId = null; onMessage(msg) })
     }
@@ -360,6 +422,10 @@ internal fun AiScreen(
         AddSourceDialog(repo, onDismiss = { addingSource = false }, onDone = { msg -> addingSource = false; onMessage(msg) })
     }
 }
+
+private fun aiTestResultText(result: ProviderTestResult): String =
+    (if (result.ok) "✓ " else "✗ ") + result.message +
+        (result.latencyMs?.let { "（${it} ms）" } ?: "")
 
 @Composable
 private fun AiAutoTestControls(
@@ -370,7 +436,7 @@ private fun AiAutoTestControls(
     ManagerSection("自动测试") {
         ManagerActionButton("自动测试", onRunManual, Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = enabled)
         Text(
-            "进入页面或数据刷新后自动依次测试所有「尚未测试」的模型；同一页面会话内每项只自动测一次，失败项保持失败、不自动无限重试；测试串行执行。",
+            "应用启动后在后台自动串行测试所有已启用且尚未测试的模型（未打开本页也会执行并持久化）；同一进程内每项只自动测一次，失败项保持失败、不自动无限重试；停用模型不会自动测试；配置或 Key 变更会清除旧结果并重新排队；网络不可用时不误记失败。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -548,34 +614,189 @@ private fun ModelEditDialog(
 }
 
 @Composable
-private fun AddModelDialog(source: ProviderSourceItem, repo: CompanionProviderRepository, onDismiss: () -> Unit, onDone: (String) -> Unit) {
+private fun AddModelFlowDialog(
+    repo: CompanionProviderRepository,
+    snapshot: ProviderSnapshot,
+    catalogProviders: List<ProviderCatalogEntry>,
+    onDismiss: () -> Unit,
+    onDone: (String) -> Unit,
+    onMessage: (String) -> Unit,
+    onOpenCustomProvider: () -> Unit,
+    onOpenKey: (String) -> Unit,
+) {
     val scope = rememberCoroutineScope()
-    var model by rememberSaveable(source.id) { mutableStateOf("") }
+    var selectedProviderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var providerQuery by rememberSaveable { mutableStateOf("") }
+    var modelQuery by rememberSaveable { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
-    AlertDialog(
-        modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
-        onDismissRequest = { if (!working) onDismiss() },
-        title = { Text("添加模型 · ${source.id}") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(model, { model = it }, label = { Text("模型 ID（如 deepseek-v4.1-flash）") }, singleLine = true)
-                Text("新模型将追加到 ${source.provider} 来源，默认停用；需先配置 API Key 才能启用。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        },
-        confirmButton = {
-            TouchTextButton(enabled = !working && model.isNotBlank(), onClick = {
-                scope.launch {
-                    working = true
-                    repo.addModel(source.id, model, false)
-                        .onSuccess { onDone("已添加模型 $it") }
-                        .onFailure { onDone(it.message ?: "添加失败") }
-                    working = false
+    var error by remember { mutableStateOf<String?>(null) }
+    val provider = catalogProviders.firstOrNull { it.id == selectedProviderId }
+    if (provider == null) {
+        val filtered = filterProviderCatalog(catalogProviders, providerQuery)
+        AlertDialog(
+            modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
+            onDismissRequest = { if (!working) onDismiss() },
+            title = { Text("添加模型 · 选择提供商") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        providerQuery, { providerQuery = it },
+                        label = { Text("搜索提供商") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), enabled = !working,
+                    )
+                    Text("选择提供商后，再选择或输入模型。主页面只展示已添加/已配置的模型。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (filtered.isEmpty()) {
+                        Text("未找到匹配的提供商", style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error)
+                    }
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(max = 340.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        filtered.forEach { entry ->
+                            val keyConfigured = entry.id in snapshot.keyConfigured
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth().clickable(enabled = !working) {
+                                    selectedProviderId = entry.id
+                                    modelQuery = ""
+                                    error = null
+                                },
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(entry.provider, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                        Text(
+                                            if (keyConfigured) "Key 已配置" else "Key 未配置",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (keyConfigured) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Text("${entry.id} · ${providerTypeLabel(entry.type)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if (entry.models.isNotEmpty()) {
+                                        Text("可选模型 ${entry.models.size} 个",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TouchTextButton(onClick = onOpenCustomProvider, enabled = !working) { Text("自定义提供商…") }
                 }
-            }) { Text(if (working) "添加中…" else "添加") }
-        },
-        dismissButton = { TouchTextButton(onClick = onDismiss, enabled = !working) { Text("取消") } },
-    )
+            },
+            confirmButton = { TouchTextButton(onClick = onDismiss, enabled = !working) { Text("取消") } },
+        )
+    } else {
+        val visible = visibleAiModels(snapshot)
+        val choices = catalogModelChoices(provider, snapshot, visible)
+        val filtered = filterModelChoices(choices, modelQuery)
+        val keyConfigured = provider.id in snapshot.keyConfigured
+        val query = modelQuery.trim()
+        val customCandidate = query.takeIf { candidate ->
+            candidate.isNotEmpty() && choices.none { it.equals(candidate, ignoreCase = true) }
+        }
+        fun addModel(modelName: String) {
+            if (working) return
+            scope.launch {
+                working = true
+                error = null
+                val enable = repo.keyFor(provider.id) != null
+                val result = repo.ensureModelAdded(provider.id, modelName, enable = enable)
+                working = false
+                result.onSuccess {
+                    val name = modelName.trim()
+                    onDone(
+                        if (enable) "已添加并启用模型 $name，已加入自动测试队列"
+                        else "已添加模型 $name（当前未配置 Key，暂未启用；配置 Key 后启用会自动测试）",
+                    )
+                }.onFailure {
+                    error = it.message ?: "添加失败"
+                    onMessage(error ?: "添加失败")
+                }
+            }
+        }
+        AlertDialog(
+            modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
+            onDismissRequest = { if (!working) onDismiss() },
+            title = { Text("添加模型 · ${provider.provider}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TouchTextButton(onClick = {
+                        selectedProviderId = null
+                        modelQuery = ""
+                        error = null
+                    }, enabled = !working) { Text("← 返回提供商") }
+                    Text("${provider.id} · ${providerTypeLabel(provider.type)} · ${provider.apiBase}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (keyConfigured) "Key 已配置" else "Key 未配置（新模型会先保存为停用）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (keyConfigured) Color(0xFF159B71) else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!keyConfigured) {
+                            TouchTextButton(onClick = { onOpenKey(provider.id) }, enabled = !working) { Text("设置 Key") }
+                        }
+                    }
+                    OutlinedTextField(
+                        modelQuery, { modelQuery = it },
+                        label = { Text("搜索模型或输入自定义模型 ID") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(), enabled = !working,
+                    )
+                    if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    error?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    if (filtered.isEmpty()) {
+                        Text(
+                            if (choices.isEmpty()) "该提供商暂无更多可选模型，可直接输入自定义模型 ID。"
+                            else "未找到匹配的模型",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(max = 280.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        filtered.forEach { name ->
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth().clickable(enabled = !working) { addModel(name) },
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                    Text("添加", style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+                    if (customCandidate != null) {
+                        ManagerActionButton(
+                            "添加自定义模型：$customCandidate",
+                            { addModel(customCandidate) },
+                            Modifier.fillMaxWidth(),
+                            ActionTone.NEUTRAL,
+                            enabled = !working,
+                        )
+                    }
+                }
+            },
+            confirmButton = { TouchTextButton(onClick = onDismiss, enabled = !working) { Text("关闭") } },
+        )
+    }
 }
 
 @Composable

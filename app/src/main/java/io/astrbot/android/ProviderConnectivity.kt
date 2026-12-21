@@ -64,7 +64,7 @@ internal fun extractProviderErrorMessage(body: String, code: Int): String {
 }
 
 internal fun providerTestResultForResponse(code: Int, body: String, latencyMs: Long): ProviderTestResult {
-    if (code in 200..299) return ProviderTestResult(true, "连接成功 · HTTP $code", latencyMs)
+    if (code in 200..299) return ProviderTestResult(true, "连通成功 · HTTP $code", latencyMs)
     val detail = extractProviderErrorMessage(body, code)
     val message = when {
         detail.contains("MissingSessionID", ignoreCase = true) ->

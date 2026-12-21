@@ -25,6 +25,7 @@ data class AiModelAutoTestProgress(
  */
 internal class AiModelAutoTester(
     private val testOne: suspend (ProviderModelItem) -> ProviderTestResult,
+    private val testOneManual: (suspend (ProviderModelItem) -> ProviderTestResult)? = null,
     private val labelOf: (ProviderModelItem) -> String = { "${it.sourceId} · ${it.model.ifBlank { it.id }}" },
     private val onProgress: (AiModelAutoTestProgress) -> Unit = {},
 ) {
@@ -33,10 +34,16 @@ internal class AiModelAutoTester(
 
     internal fun autoAttemptedIds(): Set<String> = synchronized(autoAttempted) { autoAttempted.toSet() }
 
-    /** Returns the number of models tested in this automatic pass. */
+    /** Lets config/Key changes invalidate old results and put the affected models back into the auto queue. */
+    internal fun forgetAttempted(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        synchronized(autoAttempted) { autoAttempted.removeAll(ids) }
+    }
+
+    /** Automatic mode only tests ENABLED models without a result (once per session); disabled models are skipped. */
     suspend fun runAuto(models: List<ProviderModelItem>, testedIds: Set<String>): Int = mutex.withLock {
         val queue = models
-            .filter { it.id !in testedIds && synchronized(autoAttempted) { it.id !in autoAttempted } }
+            .filter { it.enable && it.id !in testedIds && synchronized(autoAttempted) { it.id !in autoAttempted } }
             .distinctBy { it.id }
         if (queue.isEmpty()) return@withLock 0
         synchronized(autoAttempted) { autoAttempted += queue.map { it.id } }
@@ -65,7 +72,7 @@ internal class AiModelAutoTester(
                 ),
             )
             try {
-                testOne(model)
+                if (mode == AiModelAutoTestMode.MANUAL) (testOneManual ?: testOne)(model) else testOne(model)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (t: Throwable) {
