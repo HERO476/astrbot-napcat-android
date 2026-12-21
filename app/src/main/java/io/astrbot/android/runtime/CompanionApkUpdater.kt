@@ -62,6 +62,8 @@ data class ApkUpdateState(
     val sourceLabel: String = "",
     val speedBytesPerSec: Long = 0L,
     val attemptId: String = "",
+    val waitingNetwork: Boolean = false,
+    val paused: Boolean = false,
 )
 
 private data class DownloadSnapshot(
@@ -155,6 +157,8 @@ object CompanionApkUpdater {
      * through the IO flow; the permission page is opened by UI observing NEED_PERMISSION state.
      */
     fun requestUpdate(context: Context, result: CompanionUpdateResult) {
+        // Every explicit initiation/retry gets one fresh auto-scroll token (even if already active).
+        UpdateScrollSignal.notifyUpdateInitiated()
         val app = context.applicationContext
         synchronized(lock) { if (appContext == null) appContext = app }
         startForegroundObserver(app)
@@ -557,6 +561,8 @@ object CompanionApkUpdater {
                 message = "正在测速选择最快下载源…",
                 sourceLabel = "正在选择下载源…",
                 speedBytesPerSec = 0L,
+                waitingNetwork = false,
+                paused = false,
             ) else it
         }
         val selected = try {
@@ -655,10 +661,13 @@ object CompanionApkUpdater {
         val id = pending.downloadId
         val sourceLabel = pending.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label }
         progressJob = scope.launch(Dispatchers.IO) {
-            var firstSample = true
-            var lastBytes = 0L
+            val startedNanos = System.nanoTime()
+            var lastProgressBytes = -1L
+            var lastProgressNanos = startedNanos
+            var lastSampleBytes = -1L
             var lastSampleNanos = 0L
-            var lastSpeed = pending.lastSpeedBytesPerSec
+            var lastGrowthNanos = startedNanos
+            var lastSpeed = pending.lastSpeedBytesPerSec.coerceAtLeast(0L)
             var lastPersistNanos = 0L
             while (isActive) {
                 if (!isCurrentPending(app, pending)) break
@@ -677,25 +686,47 @@ object CompanionApkUpdater {
                 }
                 val now = System.nanoTime()
                 val bytes = snapshot.bytes.coerceAtLeast(0L)
-                if (firstSample) {
-                    firstSample = false
-                    lastBytes = bytes
+                if (lastProgressBytes < 0L || bytes != lastProgressBytes) {
+                    lastProgressBytes = bytes
+                    lastProgressNanos = now
+                    if (bytes > 0L) lastGrowthNanos = now
+                }
+                if (lastSampleBytes < 0L || lastSampleNanos == 0L) {
+                    lastSampleBytes = bytes
                     lastSampleNanos = now
                 } else {
-                    val elapsedSeconds = (now - lastSampleNanos) / 1_000_000_000.0
-                    if (elapsedSeconds >= 0.2) {
-                        if (bytes >= lastBytes) {
-                            lastSpeed = ((bytes - lastBytes) / elapsedSeconds).toLong().coerceAtLeast(0L)
-                        }
-                        lastBytes = bytes
+                    val elapsedMillis = (now - lastSampleNanos) / 1_000_000L
+                    if (elapsedMillis >= 200L) {
+                        if (bytes > lastSampleBytes) lastGrowthNanos = now
+                        lastSpeed = UpdateDownloadProgressPolicy.nextSpeed(
+                            previousSpeed = lastSpeed,
+                            previousBytes = lastSampleBytes,
+                            currentBytes = bytes,
+                            elapsedMillis = elapsedMillis,
+                            millisSinceGrowth = (now - lastGrowthNanos) / 1_000_000L,
+                        )
+                        lastSampleBytes = bytes
                         lastSampleNanos = now
                     }
                 }
+                val noGrowthMillis = (now - lastProgressNanos) / 1_000_000L
+                val stallAction = UpdateDownloadProgressPolicy.stallAction(
+                    status = snapshot.status,
+                    noGrowthMillis = noGrowthMillis,
+                    isMirror = pending.sourceKind == UpdateDownloadSourceKind.MIRROR.id,
+                    mirrorRetryDone = pending.mirrorRetryDone,
+                )
+                if (stallAction != null) {
+                    handleStall(app, pending, stallAction)
+                    break
+                }
+                val transferStatus = UpdateDownloadProgressPolicy.statusOf(snapshot.status, snapshot.reason)
                 _state.update {
                     if (it.downloadId == id) it.copy(
                         phase = ApkUpdatePhase.DOWNLOADING,
-                        message = if (snapshot.status == DownloadManager.STATUS_PAUSED &&
-                            snapshot.reason == DownloadManager.PAUSED_QUEUED_FOR_WIFI) "等待 Wi-Fi 继续下载…" else "正在下载更新包…",
+                        message = transferStatus?.text ?: "正在下载更新包…",
+                        waitingNetwork = transferStatus?.waiting == true,
+                        paused = transferStatus?.paused == true,
                         bytesDownloaded = bytes,
                         totalBytes = if (snapshot.total > 0L) snapshot.total else pending.size,
                         sourceLabel = sourceLabel.ifBlank { it.sourceLabel },
@@ -709,6 +740,22 @@ object CompanionApkUpdater {
                 delay(500)
             }
         }
+    }
+
+    private fun handleStall(app: Context, pending: PendingApkUpdate, action: DownloadStallAction) {
+        val message = when (action) {
+            DownloadStallAction.RETRY_DIRECT -> "镜像源长时间无下载进度，正在改用 GitHub 直连重试…"
+            DownloadStallAction.FAIL -> "下载长时间没有进度，请检查网络后重试"
+        }
+        flow(app).handleDownloadOrVerifyFailure(
+            message,
+            pending.version,
+            pending.sha256,
+            allowMirrorRetry = action == DownloadStallAction.RETRY_DIRECT,
+            expectedAttemptId = pending.attemptId,
+            expectedDownloadId = pending.downloadId,
+            mirrorRetryMessage = message,
+        )
     }
 
     private fun queryAndApply(app: Context, pending: PendingApkUpdate, allowAutoInstall: Boolean) {
@@ -733,11 +780,13 @@ object CompanionApkUpdater {
             DownloadManager.STATUS_SUCCESSFUL -> verifyDownloaded(app, pending, allowAutoInstall)
             DownloadManager.STATUS_FAILED -> handleFailure(app, pending, snapshot.reason)
             else -> {
+                val transferStatus = UpdateDownloadProgressPolicy.statusOf(snapshot.status, snapshot.reason)
                 _state.value = ApkUpdateState(
                     phase = ApkUpdatePhase.DOWNLOADING,
                     version = pending.version,
-                    message = if (snapshot.status == DownloadManager.STATUS_PAUSED &&
-                        snapshot.reason == DownloadManager.PAUSED_QUEUED_FOR_WIFI) "等待 Wi-Fi 继续下载…" else "正在下载更新包…",
+                    message = transferStatus?.text ?: "正在下载更新包…",
+                    waitingNetwork = transferStatus?.waiting == true,
+                    paused = transferStatus?.paused == true,
                     bytesDownloaded = snapshot.bytes.coerceAtLeast(0L),
                     totalBytes = if (snapshot.total > 0L) snapshot.total else pending.size,
                     downloadId = pending.downloadId,

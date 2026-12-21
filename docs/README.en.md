@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Ubuntu-PRoot-E95420?style=for-the-badge&amp;logo=ubuntu&amp;logoColor=white" alt="PRoot Ubuntu" />
   </p>
   <p>
-    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.26"><img src="https://img.shields.io/badge/Version-1.0.26-3867FF?style=flat-square" alt="Version 1.0.26" /></a>
+    <a href="https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.27"><img src="https://img.shields.io/badge/Version-1.0.27-3867FF?style=flat-square" alt="Version 1.0.27" /></a>
     <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&amp;logo=android&amp;logoColor=white" alt="Android 8.0 and above" />
     <img src="https://img.shields.io/badge/Architecture-ARM64-64748B?style=flat-square" alt="ARM64" />
     <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MIT-18A978?style=flat-square" alt="MIT License" /></a>
@@ -35,7 +35,7 @@
 
 Built with Kotlin and Jetpack Compose, the app provides native management in Simplified Chinese and English. Connect QQ official bots and official WeChat ClawBot from Home, and use the embedded AstrBot WebUI for models, plugins and personas. Terminal and Tasks run user-deployed Ubuntu programs; optional extensions include LAN access, SSH, Linux QQ and cpolar.
 
-The current internal-test version is **1.0.26** (the 1.0.x test line).
+The current internal-test version is **1.0.27** (the 1.0.x test line).
 
 > **Internal test notice**: 1.0.x builds are signed with a temporary internal-test certificate, SHA-256 `540fd117bf009b5da3085cc4b1cf40384dcd99c8dcfb2e1db387283f820d171d`, not a production release certificate. Download test builds only from [Releases](https://github.com/HERO476/astrbot-napcat-android/releases).
 

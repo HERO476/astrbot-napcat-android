@@ -17,8 +17,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -33,6 +37,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -2132,6 +2138,7 @@ private fun AboutSettings(context: Context) {
 
 // ---------------------------------------------------------------- Update
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onMessage: (String) -> Unit) {
     val scope = rememberCoroutineScope()
@@ -2140,6 +2147,10 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
     var accelerationEnabled by remember { mutableStateOf(CompanionApkUpdater.accelerationEnabled(context)) }
     var notificationsGranted by remember { mutableStateOf(permissionNotifications(context)) }
     val result = state.result
+    val scrollState = rememberScrollState()
+    val scrollRequestToken by UpdateScrollSignal.requests.collectAsStateWithLifecycle()
+    val progressBringIntoView = remember { BringIntoViewRequester() }
+    var progressAreaReady by remember(result?.latestVersion) { mutableStateOf(false) }
     var lastPermissionNonce by rememberSaveable { mutableStateOf(0L) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         CompanionApkUpdater.onPermissionResult(context)
@@ -2190,6 +2201,29 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
     fun startApkUpdate(r: CompanionUpdateResult) {
         CompanionApkUpdater.requestUpdate(context, r)
     }
+    // One auto-locate per explicit initiation/retry token; phase changes never re-scroll.
+    LaunchedEffect(
+        scrollRequestToken,
+        progressAreaReady,
+        result?.hasUpdate,
+        result?.latestVersion,
+        apkState.phase,
+    ) {
+        val current = result
+        if (scrollRequestToken <= 0L || !progressAreaReady || current?.hasUpdate != true) return@LaunchedEffect
+        val activePhase = apkState.phase in setOf(
+            ApkUpdatePhase.PREPARING,
+            ApkUpdatePhase.NEED_PERMISSION,
+            ApkUpdatePhase.DOWNLOADING,
+            ApkUpdatePhase.VERIFYING,
+            ApkUpdatePhase.READY,
+            ApkUpdatePhase.FAILED,
+        )
+        if (!activePhase) return@LaunchedEffect
+        if (UpdateScrollSignal.consumeAutoScroll(scrollRequestToken)) {
+            progressBringIntoView.bringIntoView()
+        }
+    }
     fun openGithub(r: CompanionUpdateResult?) {
         if (!CompanionUpdateRuntime.openReleasePage(context, r?.releaseUrl)) toast(context, "无法打开浏览器")
     }
@@ -2211,7 +2245,15 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
     }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
+        Modifier.fillMaxSize()
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    UpdateScrollSignal.markUserScrolled()
+                }
+            }
+            .verticalScroll(scrollState)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         ManagerSection("当前版本与自动检查") {
@@ -2316,6 +2358,14 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }
+                Column(
+                    Modifier.fillMaxWidth()
+                        .bringIntoViewRequester(progressBringIntoView)
+                        .onGloballyPositioned { coordinates ->
+                            if (coordinates.size.width > 0 && coordinates.size.height > 0) progressAreaReady = true
+                        },
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                 if (r.hasUpdate) {
                     val versionText = versionLabel(r.latestVersion)
                     val activeState = apkState.takeIf { it.version == r.latestVersion.orEmpty().trim() } ?: ApkUpdateState()
@@ -2362,17 +2412,28 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                             ApkUpdatePhase.DOWNLOADING -> {
                                 val total = activeState.totalBytes.coerceAtLeast(r.downloadSize)
                                 val downloaded = activeState.bytesDownloaded.coerceAtLeast(0L)
+                                val waiting = activeState.waitingNetwork || activeState.paused
+                                val statusText = activeState.message.ifBlank {
+                                    if (activeState.paused) "已暂停，等待网络恢复…" else if (activeState.waitingNetwork) "等待网络连接…" else "正在下载更新包…"
+                                }
                                 StatusLine("下载源", activeState.sourceLabel.ifBlank { "GitHub 直连" }, null)
-                                StatusLine("下载速度", CompanionApkUpdater.formatSpeed(activeState.speedBytesPerSec), null)
+                                if (waiting) {
+                                    StatusLine("下载状态", statusText, false)
+                                } else {
+                                    StatusLine("下载速度", CompanionApkUpdater.formatSpeed(activeState.speedBytesPerSec), null)
+                                }
+                                Text(statusText, style = MaterialTheme.typography.bodySmall,
+                                    color = if (waiting) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                                val progressPrefix = if (waiting) "已下载" else "正在下载"
                                 if (total > 0L) {
                                     val fraction = (downloaded.toDouble() / total.toDouble()).coerceIn(0.0, 1.0).toFloat()
                                     LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
                                     val percent = ((downloaded * 100L) / total).coerceIn(0L, 100L)
-                                    Text("正在下载：${CompanionApkUpdater.formatBytes(downloaded)} / ${CompanionApkUpdater.formatBytes(total)}（$percent%）",
+                                    Text("$progressPrefix：${CompanionApkUpdater.formatBytes(downloaded)} / ${CompanionApkUpdater.formatBytes(total)}（$percent%）",
                                         style = MaterialTheme.typography.bodySmall)
                                 } else {
                                     LinearProgressIndicator(Modifier.fillMaxWidth())
-                                    Text("正在下载：${CompanionApkUpdater.formatBytes(downloaded)}",
+                                    Text("$progressPrefix：${CompanionApkUpdater.formatBytes(downloaded)}",
                                         style = MaterialTheme.typography.bodySmall)
                                 }
                                 val notificationHint = UpdateDownloadBackgroundPolicy.notificationHint(notificationsGranted)
@@ -2418,6 +2479,7 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                     }
                     Text("更新包仅在点击「下载并更新」或「立即更新」后下载；安装前会校验包名、versionCode 与签名，必须由你确认后才会调起系统安装器，不会静默安装。下载失败可重试，或使用「前往 GitHub」手动下载。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 }
             }
         }

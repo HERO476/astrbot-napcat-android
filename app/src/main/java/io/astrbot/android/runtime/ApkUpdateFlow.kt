@@ -303,6 +303,7 @@ internal class ApkUpdateFlow(
         allowMirrorRetry: Boolean = true,
         expectedAttemptId: String = "",
         expectedDownloadId: Long = 0L,
+        mirrorRetryMessage: String = "镜像源下载或校验失败，正在改用 GitHub 直连重试…",
     ): Boolean = synchronized(lock) {
         val record = readRecord()
         // Ignore late callbacks from an older attempt/task so they can never kill a fresh retry.
@@ -341,7 +342,7 @@ internal class ApkUpdateFlow(
                 fail("无法保存更新记录，请重试", version.ifBlank { record.version }, sha256.ifBlank { record.sha256 })
                 return true
             }
-            publishDispatched(retry, ApkUpdatePhase.DOWNLOADING, "镜像源下载或校验失败，正在改用 GitHub 直连重试…")
+            publishDispatched(retry, ApkUpdatePhase.DOWNLOADING, mirrorRetryMessage)
             enqueue(retry)
             return true
         }
