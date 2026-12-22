@@ -51,9 +51,11 @@ JUDGE_SYSTEM_PROMPT = """你是群聊消息的「是否接话」判断器，只�
 
 JUDGE_CAUTION_APPEND = """补充谨慎要求：本群本小时回复数已达到软上限。请比平时更谨慎地判断是否接话，只有明确值得回复时才 reply=true，confidence 按实际判断填写，不要因为配额而改变 JSON 输出格式。"""
 
-THINKING_PROMPT_MEDIUM = """[群聊思考策略] 请先认真思考再回答：至少按中等思考强度处理，先理解当前群聊上下文和对方意图，再给出具体、有依据、有分寸的回答；不要敷衍，不要只回一两个字或空泛应付。"""
+THINKING_PROMPT_MEDIUM = """[群聊思考策略] 先在脑子里按中等思考强度想清楚当前群聊上下文和对方意图，再回复；但说出来要像群里熟人接话：短句、口语、自然，只回真正要说的那一两句，不要长篇大论、不要客服腔、不要列清单，也不要为了显得认真而说套话；不要敷衍，不要空泛应付。"""
 
-THINKING_PROMPT_HIGH = """[群聊思考策略] 本群本小时互动已超过软上限：请按高思考强度处理，先充分梳理上下文、对方意图和可能的误解，再给出谨慎、具体且有帮助的回答；避免冲动回复和敷衍应付。"""
+THINKING_PROMPT_HIGH = """[群聊思考策略] 本群本小时互动已超过软上限：先在脑子里按高思考强度想清楚上下文、对方意图和可能的误解，保持谨慎再开口；语气仍然自然克制、像熟人接话，简短说重点，不冲动、不敷衍，也不要写成正式建议书或列清单。"""
+
+COLD_FALLBACK_PROMPT = """[群聊冷清接话] 群里现在比较安静，顺着对方这句自然接一句或两句就行，像熟人随口搭话；别用固定开场白或客服模板，别硬找话题，也别连着追问。"""
 
 _PLACEHOLDER_RE = re.compile(
     r"\[(?:图片|表情(?::[^\]]*)?|动画表情|商城表情|超级表情|CQ:[^\]]*|At:[^\]]*|"
@@ -604,9 +606,16 @@ class GroupParticipation(Star):
                 return
             level = plan.get("thinking_level", BASE_THINKING_LEVEL)
             instruction = THINKING_PROMPT_HIGH if level == "high" else THINKING_PROMPT_MEDIUM
+            decision = _get_event_extra(event, "group_participation_decision")
+            cold = isinstance(decision, dict) and (
+                decision.get("forced_cold") is True or decision.get("cold") is True
+            )
             current = getattr(req, "system_prompt", "") or ""
             if instruction.strip() not in current:
-                req.system_prompt = (current + "\n\n" + instruction).strip()
+                current = (current + "\n\n" + instruction).strip()
+            if cold and COLD_FALLBACK_PROMPT.strip() not in current:
+                current = (current + "\n\n" + COLD_FALLBACK_PROMPT).strip()
+            req.system_prompt = current
         except Exception as exc:
             logger.info(f"[group_participation] thinking policy skipped: {type(exc).__name__}")
 

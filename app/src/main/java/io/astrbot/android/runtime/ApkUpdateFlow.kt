@@ -254,17 +254,28 @@ internal class ApkUpdateFlow(
             return true
         }
         val existingPartial = if (existing != null) partialOf(existing) else 0L
-        val existingResumeSource = existing?.resumeSourceUrl?.takeIf { it.isNotBlank() }
-            ?: existing?.let { pendingCurrentUrl(it) }.orEmpty()
+        val existingCurrentSource = existing?.let { pendingCurrentUrl(it) }.orEmpty()
+        val existingResumeSource = existing?.resumeSourceUrl?.trim().orEmpty()
+            .ifBlank { existingCurrentSource }
+        val existingResumeSameSource = existing != null &&
+            existingResumeSource.isNotBlank() &&
+            existingResumeSource == existingCurrentSource
+        val existingResumePlan = if (existing != null) {
+            UpdateMultiSourcePolicy.resumePlan(
+                existingDownloadId = -1L,
+                existingTaskActive = false,
+                sameSource = existingResumeSameSource,
+                partialBytes = existingPartial,
+                expectedSize = existing.size,
+            )
+        } else null
         val canResumePartial = existing != null &&
             existing.apkPath.isNotBlank() &&
-            existing.resumeOffset > 0L &&
-            existingPartial > 0L &&
-            UpdateMultiSourcePolicy.isValidPartial(existingPartial, existing.size) &&
-            existingResumeSource.isNotBlank() &&
-            apkExists(existing)
+            existingResumeSameSource &&
+            apkExists(existing) &&
+            existingResumePlan?.mode == UpdateResumeMode.RANGE
         val pending = if (canResumePartial && existing != null) {
-            // Same version + same release URL valid partial: preserve file/fields and resume via Range.
+            // Same version + same release URL + same-origin valid partial: reuse resumePlan offset and Range.
             record.copy(
                 downloadId = -1L,
                 apkPath = existing.apkPath,
@@ -279,7 +290,7 @@ internal class ApkUpdateFlow(
                 lastSpeedBytesPerSec = 0L,
                 sources = existing.sources,
                 failedSourceUrls = emptyList(),
-                resumeOffset = existingPartial,
+                resumeOffset = existingResumePlan?.offsetBytes ?: existingPartial,
                 resumeBasePath = existing.resumeBasePath.ifBlank { existing.apkPath },
                 resumePartPath = "",
                 resumeSourceUrl = existingResumeSource,
@@ -715,7 +726,7 @@ internal class ApkUpdateFlow(
 
     /** Verification/storage/cancel/merge failures must delete artifacts instead of retaining partials. */
     private fun isNonRetainFailure(message: String): Boolean =
-        listOf("校验", "SHA-256", "不一致", "包名", "版本", "签名", "损坏", "空间", "存储", "取消", "合并", "断点续传", "安装包信息", "缺少有效")
+        listOf("校验", "SHA-256", "不一致", "包名", "版本", "签名", "损坏", "空间", "存储", "取消", "合并", "合并失败", "断点续传", "安装包信息", "缺少有效")
             .any { message.contains(it) }
 
     private fun matchesExpectedAttempt(record: PendingApkUpdate?, attemptId: String, downloadId: Long): Boolean {

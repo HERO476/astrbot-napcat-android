@@ -785,6 +785,45 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         self.assertEqual(len(provider.calls), 1)
         self.assertEqual(context.outgoing, [])
 
+    def test_cold_group_fallback_hint_is_conversational(self):
+        provider = FakeProvider(text='{"reply": false, "confidence": 0.99, "reason": "闲聊"}')
+        plugin, _ = self.make_plugin(provider)
+        event = FakeEvent(text="群里有人吗")
+        asyncio.run(plugin.smart_group_gate(event))
+        self.assertFalse(event.stopped)
+        self.assertTrue(event.extras["group_participation_decision"]["forced_cold"])
+
+        req = SimpleNamespace(system_prompt="基础提示词")
+        asyncio.run(plugin.apply_group_thinking_policy(event, req))
+        self.assertIn("中等思考强度", req.system_prompt)
+        self.assertIn("不要客服腔", req.system_prompt)
+        self.assertIn("不要列清单", req.system_prompt)
+        self.assertIn("群聊冷清接话", req.system_prompt)
+        self.assertIn("像熟人随口搭话", req.system_prompt)
+        self.assertIn("别用固定开场白或客服模板", req.system_prompt)
+        # Cold fallback hint is idempotent.
+        asyncio.run(plugin.apply_group_thinking_policy(event, req))
+        self.assertEqual(1, req.system_prompt.count("群聊冷清接话"))
+        # The judge prompt only shapes the decision call and never leaks into the formal reply prompt.
+        judge_system = provider.calls[0]["system_prompt"]
+        self.assertIn("只输出一个 JSON 对象", judge_system)
+        self.assertNotIn("群聊冷清接话", judge_system)
+        self.assertNotIn("日常聊天风格", judge_system)
+        self.assertNotIn("只输出一个 JSON", req.system_prompt)
+        # Non-cold replies do not get the cold hint.
+        self.mod.STATE_PATH = self.root / "state_non_cold_hint.json"
+        write_settings(self.root)
+        self.mod.SETTINGS = self.mod._SettingsStore()
+        warm_provider = FakeProvider(text='{"reply": true, "confidence": 0.95, "reason": "ok"}')
+        warm_plugin, _ = self.make_plugin(warm_provider)
+        self.seed_activity(warm_plugin, 6)
+        warm = FakeEvent(text="正常群聊接话")
+        asyncio.run(warm_plugin.smart_group_gate(warm))
+        warm_req = SimpleNamespace(system_prompt="基础提示词")
+        asyncio.run(warm_plugin.apply_group_thinking_policy(warm, warm_req))
+        self.assertIn("中等思考强度", warm_req.system_prompt)
+        self.assertNotIn("群聊冷清接话", warm_req.system_prompt)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

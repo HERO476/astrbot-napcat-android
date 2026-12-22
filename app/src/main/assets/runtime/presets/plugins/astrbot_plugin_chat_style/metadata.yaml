@@ -1,0 +1,6 @@
+name: astrbot_plugin_chat_style
+display_name: 日常聊天风格层
+author: astrbot_android_manager
+desc: 降低 QQ 回复的人机感：统一注入日常聊天风格约束，并在发送前轻量清理 Markdown 列表与客服套话，不删改事实和关键信息。
+version: 1.0.0
+astrbot_version: '>=4.29.1,<4.30'

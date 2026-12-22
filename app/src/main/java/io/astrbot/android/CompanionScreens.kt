@@ -1061,8 +1061,12 @@ internal fun QqScreen(
                 }
             }
             ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = true)
-            ManagerActionButton("聊天设置（私聊 / 群聊）", { onNavigate(CompanionScreen.CHAT_SETTINGS) },
-                Modifier.fillMaxWidth(), ActionTone.ACCENT, enabled = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                ManagerActionButton("好友私聊设置", { onNavigate(CompanionScreen.CHAT_SETTINGS_PRIVATE) },
+                    Modifier.weight(1f), ActionTone.ACCENT, enabled = true)
+                ManagerActionButton("群聊设置", { onNavigate(CompanionScreen.CHAT_SETTINGS_GROUP) },
+                    Modifier.weight(1f), ActionTone.ACCENT, enabled = true)
+            }
             Text("首次使用会先准备内置运行环境，再自动下载并校验 Linux QQ、释放 NapCat、写入 OneBot 配置并启动桌面二维码；失败可重试或手动选择本地 deb。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1901,6 +1905,12 @@ private fun SettingsMenuList(
         SettingsMenuRow("QQ", R.drawable.platform_qq, "QQ 接管、扫码、日志与自动好友", active) { onNavigate(CompanionScreen.QQ) }
         SettingsMenuRow("人格", R.drawable.ic_persona, "默认：${persona.defaultId ?: "可爱"} · 预置 ${persona.presets.size.ifZero(22)} 个", active) {
             onNavigate(CompanionScreen.PERSONA)
+        }
+        SettingsMenuRow("好友私聊设置", R.drawable.ic_persona, "好友会话：搜索、备注、回复开关、人格、模型与独立记忆", active) {
+            onNavigate(CompanionScreen.CHAT_SETTINGS_PRIVATE)
+        }
+        SettingsMenuRow("群聊设置", R.drawable.ic_tasks, "群会话：搜索、备注、智能参与、每小时上限、冷却、人格、模型与独立记忆", active) {
+            onNavigate(CompanionScreen.CHAT_SETTINGS_GROUP)
         }
         SettingsMenuRow("AI安全", R.drawable.ic_ai, "AI 思考强度（默认高）与默认拒绝安全策略", active) { onSection("AI安全") }
         SettingsMenuRow("权限", R.drawable.ic_notification,

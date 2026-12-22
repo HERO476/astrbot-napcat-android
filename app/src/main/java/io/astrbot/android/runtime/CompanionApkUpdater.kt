@@ -930,14 +930,20 @@ object CompanionApkUpdater {
                 sourceNotice = pending.sourceNotice,
                 attemptId = pending.attemptId,
             )
-            val file = if (pending.resumeOffset > 0L) {
+            val resumed = pending.resumeOffset > 0L
+            val file = if (resumed) {
                 assembleResumedApk(app, pending)
             } else {
                 resolveDownloadedFile(app, pending)
             }
             if (file == null || !file.isFile || file.length() <= 0L) {
+                val message = if (resumed) {
+                    "断点续传合并失败：安装包不完整或大小不符，请重试下载"
+                } else {
+                    "未找到已下载的安装包，请重试下载"
+                }
                 flow(app).handleDownloadOrVerifyFailure(
-                    "未找到已下载的安装包，请重试下载",
+                    message,
                     pending.version,
                     pending.sha256,
                     expectedAttemptId = pending.attemptId,

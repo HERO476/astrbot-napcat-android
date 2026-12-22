@@ -124,7 +124,7 @@ private fun SessionEditDialog(
                     Switch(checked = sessionEnabled, onCheckedChange = { sessionEnabled = it }, enabled = !busy)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("LLM 回复启用", Modifier.weight(1f))
+                    Text("回复开关（LLM 回复启用）", Modifier.weight(1f))
                     Switch(checked = llmEnabled, onCheckedChange = { llmEnabled = it }, enabled = !busy)
                 }
                 SelectorRow(
@@ -192,9 +192,12 @@ internal fun ChatSettingsScreen(
     context: android.content.Context,
     manager: ManagerState,
     napcat: NapCatState,
+    kind: ChatKind,
     onTakeover: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
+    val isGroup = kind == ChatKind.GROUP
+    val pageTitle = if (isGroup) "群聊设置" else "好友私聊设置"
     val scope = rememberCoroutineScope()
     val repo = remember { ChatSettingsRepository(context) }
     val origin = manager.webUis[ServiceId.ASTRBOT]?.endpoint?.origin
@@ -213,26 +216,23 @@ internal fun ChatSettingsScreen(
     val astrBotReady = manager.services[ServiceId.ASTRBOT]?.canOpenWebUi == true
     val qqLoggedIn = !napcat.onlineUin.isNullOrBlank()
     val canEdit = astrBotReady && qqLoggedIn && client != null
-    var catalog by remember { mutableStateOf<ChatSettingsCatalog?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
-    var filter by rememberSaveable { mutableStateOf<String?>(null) }
-    var query by rememberSaveable { mutableStateOf("") }
-    var batchRemark by rememberSaveable { mutableStateOf("") }
-    var selected by remember { mutableStateOf(setOf<String>()) }
-    var editing by remember { mutableStateOf<ChatSessionItem?>(null) }
-    var clearTarget by remember { mutableStateOf<ChatSessionItem?>(null) }
-    var confirmBatchClear by remember { mutableStateOf(false) }
-    var batchChoiceTitle by remember { mutableStateOf<String?>(null) }
-    var batchChoiceKind by remember { mutableStateOf<String?>(null) }
-    var pendingBatchChoices by remember { mutableStateOf<List<Pair<String?, String>>>(emptyList()) }
+    var catalog by remember(kind) { mutableStateOf<ChatSettingsCatalog?>(null) }
+    var busy by remember(kind) { mutableStateOf(false) }
+    var error by remember(kind) { mutableStateOf<String?>(null) }
+    var notice by remember(kind) { mutableStateOf<String?>(null) }
+    var query by rememberSaveable(kind) { mutableStateOf("") }
+    var batchRemark by rememberSaveable(kind) { mutableStateOf("") }
+    var selected by remember(kind) { mutableStateOf(setOf<String>()) }
+    var editing by remember(kind) { mutableStateOf<ChatSessionItem?>(null) }
+    var clearTarget by remember(kind) { mutableStateOf<ChatSessionItem?>(null) }
+    var confirmBatchClear by remember(kind) { mutableStateOf(false) }
+    var batchChoiceTitle by remember(kind) { mutableStateOf<String?>(null) }
+    var batchChoiceKind by remember(kind) { mutableStateOf<String?>(null) }
+    var pendingBatchChoices by remember(kind) { mutableStateOf<List<Pair<String?, String>>>(emptyList()) }
 
-    val kindFilter = when (filter) {
-        "private" -> ChatKind.PRIVATE
-        "group" -> ChatKind.GROUP
-        else -> null
-    }
+    val allItems = catalog?.items.orEmpty()
+    val kindItems = allItems.filter { it.kind == kind }
+    val visible = ChatSessionListMerger.filter(kindItems, kind, query)
     val loadCatalog: suspend () -> ChatSettingsCatalog = {
         val activeClient = client ?: error("AstrBot 接口不可用")
         val secret = withContext(Dispatchers.IO) { AstrBotLocalSession.secret(context, nonce) }
@@ -270,7 +270,7 @@ internal fun ChatSettingsScreen(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ManagerSection("聊天设置（私聊 / 群聊）") {
+        ManagerSection(pageTitle) {
             if (!canEdit) {
                 Text(
                     when {
@@ -286,8 +286,14 @@ internal fun ChatSettingsScreen(
                     ManagerActionButton("刷新", { refresh() }, Modifier.weight(1f), ActionTone.NEUTRAL)
                 }
             } else {
-                Text("仅在 AstrBot 运行且 QQ 已登录时可编辑。列表合并 NapCat 好友/群与 AstrBot 已知会话（按 UMO 去重），无历史记录的会话也会显示并默认启用、跟随全局。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (isGroup) {
+                        "仅管理群聊会话。仅在 AstrBot 运行且 QQ 已登录时可编辑。列表合并 NapCat 群与 AstrBot 已知会话（按 UMO 去重），无历史记录的群也会显示并默认启用、跟随全局。"
+                    } else {
+                        "仅管理好友私聊会话。仅在 AstrBot 运行且 QQ 已登录时可编辑。列表合并 NapCat 好友与 AstrBot 已知会话（按 UMO 去重），无历史记录的好友也会显示并默认启用、跟随全局。"
+                    },
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ManagerActionButton("刷新", { refresh() }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
                     ManagerActionButton("清除选择", { selected = emptySet() }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy && selected.isNotEmpty())
@@ -299,39 +305,27 @@ internal fun ChatSettingsScreen(
         }
 
         if (canEdit) {
-            ManagerSection("筛选与批量") {
-                Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf(null to "全部", "private" to "私聊", "group" to "群聊").forEach { (value, label) ->
-                        FilterChip(
-                            selected = filter == value,
-                            onClick = { filter = value },
-                            label = { Text(label) },
-                            modifier = Modifier.heightIn(min = CompanionMinTouchTarget),
-                        )
-                    }
-                }
+            ManagerSection(if (isGroup) "筛选与批量（群聊）" else "筛选与批量（好友私聊）") {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it.take(120) },
-                    label = { Text("搜索备注名 / 昵称 / 群名 / ID / UMO") },
+                    label = {
+                        Text(
+                            if (isGroup) "搜索备注名 / 群名 / 群号 / UMO"
+                            else "搜索备注名 / 好友昵称 / QQ 号 / UMO",
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                val all = catalog?.items ?: emptyList()
-                val visible = ChatSessionListMerger.filter(all, kindFilter, query)
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ManagerActionButton("选中当前列表", { selected = visible.map { it.umo }.toSet() }, Modifier, ActionTone.NEUTRAL, enabled = !busy && visible.isNotEmpty())
-                    ManagerActionButton("选中全部", { selected = all.map { it.umo }.toSet() }, Modifier, ActionTone.NEUTRAL, enabled = !busy && all.isNotEmpty())
-                    ManagerActionButton("选中私聊", { selected = all.filter { it.kind == ChatKind.PRIVATE }.map { it.umo }.toSet() }, Modifier, ActionTone.NEUTRAL, enabled = !busy)
-                    ManagerActionButton("选中群聊", { selected = all.filter { it.kind == ChatKind.GROUP }.map { it.umo }.toSet() }, Modifier, ActionTone.NEUTRAL, enabled = !busy)
+                    ManagerActionButton("选中全部", { selected = kindItems.map { it.umo }.toSet() }, Modifier, ActionTone.NEUTRAL, enabled = !busy && kindItems.isNotEmpty())
                 }
-                Text("已选择 ${selected.size} 个会话", style = MaterialTheme.typography.bodySmall)
+                Text("已选择 ${selected.size} 个${if (isGroup) "群聊" else "好友私聊"}会话", style = MaterialTheme.typography.bodySmall)
                 fun runBatch(label: String, block: suspend (ChatSettingsCatalog) -> BatchOutcome) {
                     if (busy || selected.isEmpty()) return
                     scope.launch {
@@ -392,35 +386,37 @@ internal fun ChatSettingsScreen(
                         batchChoiceTitle = "批量设置聊天模型"
                     }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy && selected.isNotEmpty())
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    ManagerActionButton("批量智能参与开", {
-                        val groupUmos = catalog?.items?.filter { it.umo in selected && it.kind == ChatKind.GROUP }?.map { it.umo }.orEmpty()
-                        if (groupUmos.isEmpty()) notice = "请选择群聊会话" else {
-                            val outcome = repo.batchGroupRules(groupUmos, mode = GroupReplyMode.SMART)
-                            notice = outcome.summary("批量开启智能参与")
-                            catalog = catalog?.let { c -> c.copy(groupRules = repo.groupRules()) }
-                        }
-                    }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy && selected.isNotEmpty())
-                    ManagerActionButton("批量仅@回复", {
-                        val groupUmos = catalog?.items?.filter { it.umo in selected && it.kind == ChatKind.GROUP }?.map { it.umo }.orEmpty()
-                        if (groupUmos.isEmpty()) notice = "请选择群聊会话" else {
-                            val outcome = repo.batchGroupRules(groupUmos, mode = GroupReplyMode.MENTION_ONLY)
-                            notice = outcome.summary("批量关闭智能参与")
-                            catalog = catalog?.let { c -> c.copy(groupRules = repo.groupRules()) }
-                        }
-                    }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy && selected.isNotEmpty())
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    ManagerActionButton("批量冷却", {
-                        pendingBatchChoices = GroupParticipationRule.COOLDOWN_OPTIONS.map { it.toString() to GroupParticipationRule.cooldownLabel(it) }
-                        batchChoiceKind = "cooldown"
-                        batchChoiceTitle = "批量设置群聊回复冷却（兜底）"
-                    }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy && selected.isNotEmpty())
-                    ManagerActionButton("批量每小时上限", {
-                        pendingBatchChoices = GroupParticipationRule.HOURLY_OPTIONS.map { it.toString() to GroupParticipationRule.hourlyLabel(it) }
-                        batchChoiceKind = "hourly"
-                        batchChoiceTitle = "批量设置群聊每小时上限（兜底）"
-                    }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy && selected.isNotEmpty())
+                if (isGroup) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        ManagerActionButton("批量智能参与开", {
+                            val groupUmos = catalog?.items?.filter { it.umo in selected && it.kind == ChatKind.GROUP }?.map { it.umo }.orEmpty()
+                            if (groupUmos.isEmpty()) notice = "请选择群聊会话" else {
+                                val outcome = repo.batchGroupRules(groupUmos, mode = GroupReplyMode.SMART)
+                                notice = outcome.summary("批量开启智能参与")
+                                catalog = catalog?.let { c -> c.copy(groupRules = repo.groupRules()) }
+                            }
+                        }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy && selected.isNotEmpty())
+                        ManagerActionButton("批量仅@回复", {
+                            val groupUmos = catalog?.items?.filter { it.umo in selected && it.kind == ChatKind.GROUP }?.map { it.umo }.orEmpty()
+                            if (groupUmos.isEmpty()) notice = "请选择群聊会话" else {
+                                val outcome = repo.batchGroupRules(groupUmos, mode = GroupReplyMode.MENTION_ONLY)
+                                notice = outcome.summary("批量关闭智能参与")
+                                catalog = catalog?.let { c -> c.copy(groupRules = repo.groupRules()) }
+                            }
+                        }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy && selected.isNotEmpty())
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        ManagerActionButton("批量冷却", {
+                            pendingBatchChoices = GroupParticipationRule.COOLDOWN_OPTIONS.map { it.toString() to GroupParticipationRule.cooldownLabel(it) }
+                            batchChoiceKind = "cooldown"
+                            batchChoiceTitle = "批量设置群聊回复冷却（兜底）"
+                        }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy && selected.isNotEmpty())
+                        ManagerActionButton("批量每小时上限", {
+                            pendingBatchChoices = GroupParticipationRule.HOURLY_OPTIONS.map { it.toString() to GroupParticipationRule.hourlyLabel(it) }
+                            batchChoiceKind = "hourly"
+                            batchChoiceTitle = "批量设置群聊每小时上限（兜底）"
+                        }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy && selected.isNotEmpty())
+                    }
                 }
                 ManagerActionButton("批量清空所选聊天记忆", { confirmBatchClear = true },
                     Modifier.fillMaxWidth(), ActionTone.STOP, enabled = !busy && selected.isNotEmpty())
@@ -428,13 +424,15 @@ internal fun ChatSettingsScreen(
         }
 
         if (canEdit) {
-            ManagerSection("会话列表") {
-                val all = catalog?.items
-                if (all == null) {
+            ManagerSection(if (isGroup) "群会话列表" else "好友会话列表") {
+                if (catalog == null) {
                     Text(if (busy) "正在加载会话…" else "点击刷新加载会话列表", style = MaterialTheme.typography.bodySmall)
                 } else {
-                    val visible = ChatSessionListMerger.filter(all, kindFilter, query)
-                    if (visible.isEmpty()) Text("没有符合条件的会话", style = MaterialTheme.typography.bodySmall)
+                    if (kindItems.isEmpty()) {
+                        Text(if (isGroup) "暂无群聊会话" else "暂无好友私聊会话", style = MaterialTheme.typography.bodySmall)
+                    } else if (visible.isEmpty()) {
+                        Text("没有符合条件的会话", style = MaterialTheme.typography.bodySmall)
+                    }
                     visible.forEach { item ->
                         val rule = catalog?.groupRules?.get(item.umo) ?: GroupParticipationRule()
                         HorizontalDivider()

@@ -53,7 +53,8 @@ internal enum class CompanionScreen(val title: String, val icon: Int) {
     HOME("首页", R.drawable.ic_home),
     AI("AI 接入", R.drawable.ic_ai),
     QQ("QQ 接管", R.drawable.platform_qq),
-    CHAT_SETTINGS("聊天设置", R.drawable.ic_persona),
+    CHAT_SETTINGS_PRIVATE("好友私聊设置", R.drawable.ic_persona),
+    CHAT_SETTINGS_GROUP("群聊设置", R.drawable.ic_tasks),
     PERSONA("人格", R.drawable.ic_persona),
     PERMISSIONS("权限", R.drawable.ic_notification),
     UPDATE("检查更新", R.drawable.ic_update),
@@ -322,8 +323,14 @@ private fun CompanionRoot(activity: MainActivity) {
                                 onQueued = { queuedNext = it },
                                 onNavigate = { screen = it; settingsSection = null },
                             )
-                            CompanionScreen.CHAT_SETTINGS -> ChatSettingsScreen(
+                            CompanionScreen.CHAT_SETTINGS_PRIVATE -> ChatSettingsScreen(
                                 context = context, manager = manager, napcat = napcat,
+                                kind = io.astrbot.android.core.ChatKind.PRIVATE,
+                                onTakeover = { takeover() }, onMessage = { message = it },
+                            )
+                            CompanionScreen.CHAT_SETTINGS_GROUP -> ChatSettingsScreen(
+                                context = context, manager = manager, napcat = napcat,
+                                kind = io.astrbot.android.core.ChatKind.GROUP,
                                 onTakeover = { takeover() }, onMessage = { message = it },
                             )
                             CompanionScreen.PERSONA -> PersonaScreen(

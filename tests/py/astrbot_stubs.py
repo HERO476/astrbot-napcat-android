@@ -55,11 +55,18 @@ def install_stubs():
             return fn
         return deco
 
+    def on_decorating_result():
+        def deco(fn):
+            fn._on_decorating_result = True
+            return fn
+        return deco
+
     filter_mod.CustomFilter = CustomFilter
     filter_mod.EventMessageType = EventMessageType
     filter_mod.event_message_type = event_message_type
     filter_mod.custom_filter = custom_filter
     filter_mod.on_llm_request = on_llm_request
+    filter_mod.on_decorating_result = on_decorating_result
     event_mod.filter = filter_mod
     api.event = event_mod
 
