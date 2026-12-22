@@ -1906,7 +1906,7 @@ private fun SettingsMenuList(
         SettingsMenuRow("人格", R.drawable.ic_persona, "默认：${persona.defaultId ?: "可爱"} · 预置 ${persona.presets.size.ifZero(22)} 个", active) {
             onNavigate(CompanionScreen.PERSONA)
         }
-        SettingsMenuRow("好友私聊设置", R.drawable.ic_persona, "好友会话：搜索、备注、回复开关、人格、模型与独立记忆", active) {
+        SettingsMenuRow("好友私聊设置", R.drawable.ic_chat_private, "好友会话：搜索、备注、回复开关、人格、模型与独立记忆", active) {
             onNavigate(CompanionScreen.CHAT_SETTINGS_PRIVATE)
         }
         SettingsMenuRow("群聊设置", R.drawable.ic_tasks, "群会话：搜索、备注、智能参与、每小时上限、冷却、人格、模型与独立记忆", active) {

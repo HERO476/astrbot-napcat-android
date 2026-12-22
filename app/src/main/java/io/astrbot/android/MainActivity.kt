@@ -53,14 +53,28 @@ internal enum class CompanionScreen(val title: String, val icon: Int) {
     HOME("首页", R.drawable.ic_home),
     AI("AI 接入", R.drawable.ic_ai),
     QQ("QQ 接管", R.drawable.platform_qq),
-    CHAT_SETTINGS_PRIVATE("好友私聊设置", R.drawable.ic_persona),
+    CHAT_SETTINGS_PRIVATE("好友私聊设置", R.drawable.ic_chat_private),
     CHAT_SETTINGS_GROUP("群聊设置", R.drawable.ic_tasks),
     PERSONA("人格", R.drawable.ic_persona),
     PERMISSIONS("权限", R.drawable.ic_notification),
     UPDATE("检查更新", R.drawable.ic_update),
     SETTINGS("设置", R.drawable.ic_settings);
 
-    val isMain: Boolean get() = this in listOf(HOME, AI, QQ, PERSONA, SETTINGS)
+    val isMain: Boolean get() = this in mainDestinations
+
+    /** 导航栏短标签：一级入口能一眼区分私聊/群聊，同时避免窄屏底部栏过于拥挤。 */
+    val navLabel: String get() = when (this) {
+        CHAT_SETTINGS_PRIVATE -> "好友私聊"
+        CHAT_SETTINGS_GROUP -> "群聊"
+        else -> title
+    }
+
+    companion object {
+        /** 左侧 rail 与窄屏底部栏共用的一级入口顺序。 */
+        val mainDestinations: List<CompanionScreen> = listOf(
+            HOME, AI, QQ, CHAT_SETTINGS_PRIVATE, CHAT_SETTINGS_GROUP, PERSONA, SETTINGS,
+        )
+    }
 }
 
 /** Adaptive layout breakpoints and shared layout metrics (1.0.5). */
@@ -183,9 +197,7 @@ private fun CompanionRoot(activity: MainActivity) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val widthClass = companionWidthClass(maxWidth)
         val useRail = widthClass != CompanionWidthClass.COMPACT
-        val mainDestinations = remember {
-            listOf(CompanionScreen.HOME, CompanionScreen.AI, CompanionScreen.QQ, CompanionScreen.PERSONA, CompanionScreen.SETTINGS)
-        }
+        val mainDestinations = remember { CompanionScreen.mainDestinations }
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
@@ -262,7 +274,7 @@ private fun CompanionRoot(activity: MainActivity) {
                                     ) {
                                         Icon(painterResource(destination.icon), null, Modifier.size(22.dp),
                                             tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Text(destination.title, style = MaterialTheme.typography.labelSmall,
+                                        Text(destination.navLabel, style = MaterialTheme.typography.labelSmall,
                                             textAlign = TextAlign.Center, maxLines = 2,
                                             color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
@@ -283,7 +295,7 @@ private fun CompanionRoot(activity: MainActivity) {
                                 selected = active,
                                 onClick = { screen = destination; settingsSection = null },
                                 icon = { Icon(painterResource(destination.icon), null, Modifier.size(24.dp)) },
-                                label = { Text(destination.title, textAlign = TextAlign.Center) },
+                                label = { Text(destination.navLabel, textAlign = TextAlign.Center) },
                                 alwaysShowLabel = true,
                                 modifier = Modifier.heightIn(min = 56.dp),
                             )
