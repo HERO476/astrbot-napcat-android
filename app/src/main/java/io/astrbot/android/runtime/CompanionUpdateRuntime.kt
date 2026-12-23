@@ -54,6 +54,12 @@ object CompanionUpdateRuntime {
     private const val KEY_SHA256 = "result_expected_sha256"
     private const val KEY_HTTP_CODE = "result_http_code"
     private const val KEY_RATE_LIMITED = "result_rate_limited"
+    private const val KEY_PATCH_BASE_VERSION = "result_patch_base_version"
+    private const val KEY_PATCH_URL = "result_patch_url"
+    private const val KEY_PATCH_ASSET_NAME = "result_patch_asset_name"
+    private const val KEY_PATCH_SHA256 = "result_patch_sha256"
+    private const val KEY_PATCH_SIZE = "result_patch_size"
+    private const val KEY_PATCH_TARGET_SHA256 = "result_patch_target_sha256"
     private const val KEY_TOKEN_MIGRATION_DONE = "legacy_github_token_cleared"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -174,6 +180,12 @@ object CompanionUpdateRuntime {
             .putString(KEY_SHA256, stored.expectedSha256)
             .putInt(KEY_HTTP_CODE, stored.httpCode ?: -1)
             .putBoolean(KEY_RATE_LIMITED, stored.rateLimited)
+            .putString(KEY_PATCH_BASE_VERSION, stored.patchBaseVersion)
+            .putString(KEY_PATCH_URL, stored.patchUrl)
+            .putString(KEY_PATCH_ASSET_NAME, stored.patchAssetName)
+            .putString(KEY_PATCH_SHA256, stored.patchSha256)
+            .putLong(KEY_PATCH_SIZE, stored.patchSize)
+            .putString(KEY_PATCH_TARGET_SHA256, stored.patchTargetSha256)
             .apply()
         _state.update {
             it.copy(
@@ -213,6 +225,8 @@ object CompanionUpdateRuntime {
                 if (record.releaseUrl.isBlank()) editor.remove(KEY_RELEASE_URL) else editor.putString(KEY_RELEASE_URL, record.releaseUrl)
                 if (!record.hasUpdate) {
                     editor.remove(KEY_DOWNLOAD_URL).remove(KEY_DOWNLOAD_NAME).remove(KEY_DOWNLOAD_SIZE).remove(KEY_SHA256)
+                        .remove(KEY_PATCH_BASE_VERSION).remove(KEY_PATCH_URL).remove(KEY_PATCH_ASSET_NAME)
+                        .remove(KEY_PATCH_SHA256).remove(KEY_PATCH_SIZE).remove(KEY_PATCH_TARGET_SHA256)
                 }
                 editor.apply()
             }
@@ -233,6 +247,12 @@ object CompanionUpdateRuntime {
                 checkedAtMillis = lastChecked,
                 httpCode = http,
                 rateLimited = p.getBoolean(KEY_RATE_LIMITED, false),
+                patchBaseVersion = if (stillHasUpdate) p.getString(KEY_PATCH_BASE_VERSION, "").orEmpty() else "",
+                patchUrl = if (stillHasUpdate) p.getString(KEY_PATCH_URL, "").orEmpty() else "",
+                patchAssetName = if (stillHasUpdate) p.getString(KEY_PATCH_ASSET_NAME, "").orEmpty() else "",
+                patchSha256 = if (stillHasUpdate) p.getString(KEY_PATCH_SHA256, "").orEmpty() else "",
+                patchSize = if (stillHasUpdate) p.getLong(KEY_PATCH_SIZE, 0L) else 0L,
+                patchTargetSha256 = if (stillHasUpdate) p.getString(KEY_PATCH_TARGET_SHA256, "").orEmpty() else "",
             )
         } else null
         _state.value = CompanionUpdateUiState(

@@ -49,6 +49,10 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-enabled local QQ bot runtime, with persistent status and explicit stop actions" />
         </service>
+        <service android:name=".runtime.DeltaUpdateService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-initiated in-app APK incremental update patch download, synthesis, verification and install handoff with cancel action" />
+        </service>
         <receiver android:name=".runtime.RuntimeBootReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

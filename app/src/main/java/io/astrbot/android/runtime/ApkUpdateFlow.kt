@@ -1,5 +1,6 @@
 package io.astrbot.android.runtime
 
+import io.astrbot.android.core.DeltaUpdatePolicy
 import io.astrbot.android.core.UpdateDownloadAccelerationPolicy
 import io.astrbot.android.core.UpdateDownloadCandidate
 import io.astrbot.android.core.UpdateDownloadSourceKind
@@ -8,6 +9,8 @@ import io.astrbot.android.core.UpdateResumeMode
 import io.astrbot.android.core.UpdateResumePlan
 
 internal const val DEFAULT_MIRROR_RETRY_MESSAGE = "镜像源下载或校验失败，正在改用 GitHub 直连重试…"
+internal const val DOWNLOAD_KIND_APK = "apk"
+internal const val DOWNLOAD_KIND_PATCH = "patch"
 
 internal data class PendingApkUpdate(
     val version: String,
@@ -35,7 +38,19 @@ internal data class PendingApkUpdate(
     val resumePartPath: String = "",
     val resumeSourceUrl: String = "",
     val sourceNotice: String = "",
+    val downloadKind: String = DOWNLOAD_KIND_APK,
+    val fullUrl: String = "",
+    val fullName: String = "",
+    val fullSize: Long = 0L,
+    val deltaBaseVersion: String = "",
+    val deltaTargetSha256: String = "",
+    val deltaFallbackReason: String = "",
+    val deltaFallbackDone: Boolean = false,
+    val deltaSynthesized: Boolean = false,
 )
+
+internal val PendingApkUpdate.isDeltaPatch: Boolean
+    get() = downloadKind == DOWNLOAD_KIND_PATCH
 
 private fun legacyCandidate(record: PendingApkUpdate): UpdateDownloadCandidate {
     val directUrl = record.url.trim()
@@ -131,6 +146,11 @@ internal class ApkUpdateFlow(
                 sourceNotice = record.sourceNotice,
                 expectedSha256Source = record.sha256Source,
                 attemptId = record.attemptId,
+                deltaActive = record.isDeltaPatch,
+                deltaStageLabel = if (record.isDeltaPatch) "下载补丁" else "",
+                deltaFallbackReason = record.deltaFallbackReason,
+                deltaPatchSize = if (record.isDeltaPatch) record.size else 0L,
+                deltaFullSize = record.fullSize,
             ),
         )
     }
@@ -155,6 +175,11 @@ internal class ApkUpdateFlow(
                 sourceLabel = label,
                 sourceNotice = record.sourceNotice,
                 attemptId = record.attemptId,
+                deltaActive = record.isDeltaPatch,
+                deltaStageLabel = if (record.isDeltaPatch) "下载补丁" else "",
+                deltaFallbackReason = record.deltaFallbackReason,
+                deltaPatchSize = if (record.isDeltaPatch) record.size else 0L,
+                deltaFullSize = record.fullSize,
             ),
         )
     }
@@ -355,6 +380,11 @@ internal class ApkUpdateFlow(
                         sourceLabel = (record?.sourceLabel ?: current.sourceLabel).ifBlank { UpdateDownloadSourceKind.DIRECT.label },
                         expectedSha256Source = record?.sha256Source ?: current.expectedSha256Source,
                         attemptId = record?.attemptId ?: current.attemptId,
+                        deltaActive = record?.isDeltaPatch == true,
+                        deltaStageLabel = if (record?.isDeltaPatch == true) "下载补丁" else "",
+                        deltaFallbackReason = record?.deltaFallbackReason ?: current.deltaFallbackReason,
+                        deltaPatchSize = if (record?.isDeltaPatch == true) record.size else 0L,
+                        deltaFullSize = record?.fullSize ?: 0L,
                     ),
                 )
             }
@@ -416,6 +446,11 @@ internal class ApkUpdateFlow(
                         sourceNotice = record.sourceNotice,
                         expectedSha256Source = record.sha256Source,
                         attemptId = record.attemptId,
+                        deltaActive = record.deltaSynthesized,
+                        deltaStageLabel = if (record.deltaSynthesized) "安装" else "",
+                        deltaFallbackReason = record.deltaFallbackReason,
+                        deltaPatchSize = if (record.deltaSynthesized) record.size else 0L,
+                        deltaFullSize = record.fullSize,
                     ),
                 )
             } else {
@@ -671,6 +706,20 @@ internal class ApkUpdateFlow(
                 return true
             }
         }
+        if (record != null && record.isDeltaPatch && !record.deltaFallbackDone && record.fullUrl.isNotBlank()) {
+            if (record.downloadId > 0L) stopTask(record)
+            discard(record)
+            val reason = DeltaUpdatePolicy.fallbackReasonForMessage(message)
+            val fallback = fallbackToFullRecord(record, reason)
+            val fallbackMessage = "增量更新回退：$reason，已自动改用完整更新包下载"
+            if (!writeRecord(fallback)) {
+                fail("无法保存更新记录，请重试", version.ifBlank { record.version }, sha256.ifBlank { record.sha256 })
+                return true
+            }
+            publishDispatched(fallback, ApkUpdatePhase.DOWNLOADING, fallbackMessage)
+            enqueue(fallback)
+            return true
+        }
         if (record != null) {
             val failed = UpdateMultiSourcePolicy.failedAfter(record.failedSourceUrls, pendingCurrentUrl(record))
             val partial = partialOf(record)
@@ -722,6 +771,40 @@ internal class ApkUpdateFlow(
         if (record != null) discard(record)
         fail(message, version.ifBlank { record?.version.orEmpty() }, sha256.ifBlank { record?.sha256.orEmpty() })
         false
+    }
+
+    private fun fallbackToFullRecord(record: PendingApkUpdate, reason: String): PendingApkUpdate {
+        val fallbackAttempt = newAttemptId(record).ifBlank { record.attemptId }
+        return record.copy(
+            downloadKind = DOWNLOAD_KIND_APK,
+            url = record.fullUrl,
+            name = record.fullName,
+            size = record.fullSize,
+            sha256 = record.deltaTargetSha256,
+            sha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
+            downloadId = -1L,
+            apkPath = "",
+            ready = false,
+            verifiedSize = 0L,
+            verifiedMtime = 0L,
+            verifiedSha = "",
+            selectedUrl = "",
+            sourceKind = UpdateDownloadSourceKind.DIRECT.id,
+            sourceLabel = "",
+            mirrorRetryDone = false,
+            lastSpeedBytesPerSec = 0L,
+            attemptId = fallbackAttempt,
+            sources = emptyList(),
+            failedSourceUrls = emptyList(),
+            resumeOffset = 0L,
+            resumeBasePath = "",
+            resumePartPath = "",
+            resumeSourceUrl = "",
+            sourceNotice = "增量更新回退：$reason，已自动改用完整更新包下载",
+            deltaFallbackReason = reason,
+            deltaFallbackDone = true,
+            deltaSynthesized = false,
+        )
     }
 
     /** Verification/storage/cancel/merge failures must delete artifacts instead of retaining partials. */

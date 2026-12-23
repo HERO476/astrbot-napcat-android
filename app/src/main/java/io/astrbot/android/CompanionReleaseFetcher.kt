@@ -4,8 +4,10 @@ import io.astrbot.android.core.CompanionReleaseAsset
 import io.astrbot.android.core.CompanionReleaseAssetSelector
 import io.astrbot.android.core.CompanionReleaseCandidate
 import io.astrbot.android.core.CompanionReleasePager
+import io.astrbot.android.core.DeltaPatchDescriptor
 import io.astrbot.android.core.CompanionReleaseSelector
 import io.astrbot.android.core.CompanionVersion
+import io.astrbot.android.core.UpdateMultiSourcePolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -119,6 +121,12 @@ internal class CompanionReleaseFetcher(
         } else {
             ""
         }
+        val patchAsset = if (hasUpdate && selectedApk != null) {
+            best.assets.firstOrNull { DeltaPatchManifest.isManifestAsset(it.name) }
+        } else null
+        val deltaPatch = if (hasUpdate && selectedApk != null && patchAsset != null) {
+            fetchDeltaPatch(patchAsset, tag, expectedSha256, selectedApk.downloadUrl)
+        } else null
         return CompanionUpdateResult(
             state = if (hasUpdate) "update_available" else "up_to_date",
             message = if (hasUpdate) "发现新版本 $tag" else "当前已是最新版本（${tag.ifBlank { currentVersion }}）",
@@ -133,7 +141,46 @@ internal class CompanionReleaseFetcher(
             expectedSha256 = expectedSha256,
             checkedAtMillis = now,
             httpCode = lastHttpCode,
+            patchBaseVersion = deltaPatch?.baseVersion.orEmpty(),
+            patchUrl = deltaPatch?.patchUrl.orEmpty(),
+            patchAssetName = deltaPatch?.patchAssetName.orEmpty(),
+            patchSha256 = deltaPatch?.patchSha256.orEmpty(),
+            patchSize = deltaPatch?.patchSize ?: 0L,
+            patchTargetSha256 = deltaPatch?.targetApkSha256.orEmpty(),
         )
+    }
+
+    private suspend fun fetchDeltaPatch(
+        asset: CompanionReleaseAsset,
+        targetVersion: String,
+        expectedTargetSha256: String,
+        apkDownloadUrl: String,
+    ): DeltaPatchDescriptor? {
+        val url = asset.downloadUrl
+        if (!url.startsWith("https://") || url.length > 4096) return null
+        if (!UpdateMultiSourcePolicy.isValidExpectedSha256(expectedTargetSha256)) return null
+        return try {
+            val request = Request.Builder().url(url).header("User-Agent", userAgent).build()
+            val response = executeCancellable(request)
+            try {
+                if (!response.isSuccessful) return null
+                val body = response.body?.string().orEmpty()
+                if (body.length > DeltaPatchManifest.MAX_MANIFEST_BYTES) return null
+                DeltaPatchManifest.parse(
+                    jsonText = body,
+                    currentVersion = currentVersion,
+                    targetVersion = targetVersion,
+                    expectedTargetSha256 = expectedTargetSha256,
+                    apkDownloadUrl = apkDownloadUrl,
+                )
+            } finally {
+                response.close()
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun parseAssets(json: JSONObject): List<CompanionReleaseAsset> {

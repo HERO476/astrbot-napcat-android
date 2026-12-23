@@ -2354,6 +2354,18 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                         r.downloadUrl.isNotBlank(),
                     )
                     r.downloadName.takeIf { it.isNotBlank() }?.let { StatusLine("安装包文件", it, null) }
+                    val patchOffered = r.patchUrl.isNotBlank() && r.patchAssetName.isNotBlank() && r.patchSize > 0L &&
+                        UpdateMultiSourcePolicy.isValidExpectedSha256(r.patchSha256) &&
+                        r.patchTargetSha256.trim().equals(r.expectedSha256.trim(), ignoreCase = true)
+                    StatusLine(
+                        "增量更新",
+                        if (patchOffered) {
+                            "增量更新约 ${CompanionApkUpdater.formatBytes(r.patchSize)} / 完整更新 ${CompanionApkUpdater.formatBytes(r.downloadSize)}"
+                        } else {
+                            "增量更新不可用（补丁不可用） / 完整更新 ${CompanionApkUpdater.formatBytes(r.downloadSize)}"
+                        },
+                        patchOffered,
+                    )
                     if (UpdateMultiSourcePolicy.isValidExpectedSha256(r.expectedSha256)) {
                         StatusLine(
                             "SHA-256 校验",
@@ -2390,6 +2402,9 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                 if (r.hasUpdate) {
                     val versionText = versionLabel(r.latestVersion)
                     val activeState = apkState.takeIf { it.version == r.latestVersion.orEmpty().trim() } ?: ApkUpdateState()
+                    if (activeState.deltaFallbackReason.isNotBlank()) {
+                        StatusLine("增量回退", "${activeState.deltaFallbackReason}，已自动改用完整更新包", false)
+                    }
                     if (r.downloadUrl.isBlank()) {
                         Text("该 Release 未找到 arm64-v8a APK 资产，请前往 GitHub 发布页手动下载。",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -2437,7 +2452,10 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                                 val statusText = activeState.message.ifBlank {
                                     if (activeState.paused) "已暂停，等待网络恢复…" else if (activeState.waitingNetwork) "等待网络连接…" else "正在下载更新包…"
                                 }
-                                StatusLine("下载源", activeState.sourceLabel.ifBlank { "GitHub 直连" }, null)
+                                if (activeState.deltaActive || activeState.deltaStageLabel.isNotBlank()) {
+                                    StatusLine("当前阶段", activeState.deltaStageLabel.ifBlank { "下载补丁" }, null)
+                                }
+                                StatusLine("下载源", (activeState.sourceLabel.ifBlank { "GitHub 直连" }) + if (activeState.deltaActive) " · 增量补丁" else "", null)
                                 if (activeState.sourceNotice.isNotBlank()) {
                                     StatusLine("源切换/校验", activeState.sourceNotice, false)
                                 }
@@ -2476,7 +2494,20 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                                 }
                             }
                             ApkUpdatePhase.VERIFYING -> {
-                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                                if (activeState.deltaActive) {
+                                    StatusLine("当前阶段", activeState.deltaStageLabel.ifBlank { "合成" }, null)
+                                    if (activeState.deltaStageLabel == "合成" && activeState.totalBytes > 0L) {
+                                        val fraction = (activeState.bytesDownloaded.toDouble() / activeState.totalBytes.toDouble()).coerceIn(0.0, 1.0).toFloat()
+                                        LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                                        val percent = ((activeState.bytesDownloaded * 100L) / activeState.totalBytes).coerceIn(0L, 100L)
+                                        Text("合成进度：${CompanionApkUpdater.formatBytes(activeState.bytesDownloaded)} / ${CompanionApkUpdater.formatBytes(activeState.totalBytes)}（$percent%）",
+                                            style = MaterialTheme.typography.bodySmall)
+                                    } else {
+                                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    }
+                                } else {
+                                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                                }
                                 Text(activeState.message.ifBlank { "正在校验 SHA-256、包名、版本与签名…" },
                                     style = MaterialTheme.typography.bodySmall)
                                 if (activeState.expectedSha256Source.isNotBlank()) {
@@ -2487,6 +2518,9 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                             }
                             ApkUpdatePhase.READY -> {
                                 val sizeText = if (activeState.packageSize > 0L) "（${CompanionApkUpdater.formatBytes(activeState.packageSize)}）" else ""
+                                if (activeState.deltaActive || activeState.deltaStageLabel.isNotBlank()) {
+                                    StatusLine("当前阶段", activeState.deltaStageLabel.ifBlank { "安装" }, null)
+                                }
                                 Text("安装包已通过包名、版本、签名校验$sizeText；点击「立即安装」后由系统安装器再次确认，不会静默安装。",
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -2506,7 +2540,7 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                             }
                         }
                     }
-                    Text("更新包仅在点击「下载并更新」或「立即更新」后下载；安装前会校验包名、versionCode 与签名，必须由你确认后才会调起系统安装器，不会静默安装。下载失败可重试，或使用「前往 GitHub」手动下载。",
+                    Text("更新包仅在点击「下载并更新」或「立即更新」后下载；安装前会校验包名、versionCode 与签名，必须由你确认后才会调起系统安装器，不会静默安装。下载失败可重试，或使用「前往 GitHub」手动下载。增量更新在空间不足、补丁不可用或校验失败时会自动回退完整更新包，绝不安装未校验文件。",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 }

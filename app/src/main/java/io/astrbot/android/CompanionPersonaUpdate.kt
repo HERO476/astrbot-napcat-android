@@ -349,6 +349,12 @@ data class CompanionUpdateResult(
     val checkedAtMillis: Long = 0L,
     val httpCode: Int? = null,
     val rateLimited: Boolean = false,
+    val patchBaseVersion: String = "",
+    val patchUrl: String = "",
+    val patchAssetName: String = "",
+    val patchSha256: String = "",
+    val patchSize: Long = 0L,
+    val patchTargetSha256: String = "",
 )
 
 class CompanionUpdateRepository(private val context: Context) {

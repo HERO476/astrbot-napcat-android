@@ -6,6 +6,13 @@ dependencies {
 }
 tasks.test { testLogging { events("passed", "skipped", "failed") } }
 
+tasks.register<JavaExec>("deltaPatchTool") {
+    group = "verification"
+    description = "Generate/apply ASTP delta patches for the release patch pipeline"
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("io.astrbot.android.core.DeltaPatchTool")
+}
+
 tasks.withType<org.gradle.api.tasks.bundling.AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true

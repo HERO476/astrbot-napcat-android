@@ -20,6 +20,11 @@ import androidx.core.content.FileProvider
 import io.astrbot.android.BuildConfig
 import io.astrbot.android.CompanionUpdateResult
 import io.astrbot.android.core.CompanionVersion
+import io.astrbot.android.core.DeltaPatchCancelledException
+import io.astrbot.android.core.DeltaPatchCodec
+import io.astrbot.android.core.DeltaPatchDescriptor
+import io.astrbot.android.core.DeltaPatchException
+import io.astrbot.android.core.DeltaUpdatePolicy
 import io.astrbot.android.core.PermissionFallbackPolicy
 import io.astrbot.android.core.PermissionSettingsTarget
 import io.astrbot.android.core.UpdateDownloadAccelerationPolicy
@@ -72,6 +77,11 @@ data class ApkUpdateState(
     val attemptId: String = "",
     val waitingNetwork: Boolean = false,
     val paused: Boolean = false,
+    val deltaActive: Boolean = false,
+    val deltaStageLabel: String = "",
+    val deltaFallbackReason: String = "",
+    val deltaPatchSize: Long = 0L,
+    val deltaFullSize: Long = 0L,
 )
 
 private data class DownloadSnapshot(
@@ -120,8 +130,21 @@ object CompanionApkUpdater {
     private const val KEY_RESUME_PART_PATH = "resume_part_path"
     private const val KEY_SOURCE_NOTICE = "source_notice"
     private const val KEY_RESUME_SOURCE_URL = "resume_source_url"
+    private const val KEY_DOWNLOAD_KIND = "download_kind"
+    private const val KEY_FULL_URL = "full_url"
+    private const val KEY_FULL_NAME = "full_name"
+    private const val KEY_FULL_SIZE = "full_size"
+    private const val KEY_DELTA_BASE_VERSION = "delta_base_version"
+    private const val KEY_DELTA_TARGET_SHA256 = "delta_target_sha256"
+    private const val KEY_DELTA_FALLBACK_REASON = "delta_fallback_reason"
+    private const val KEY_DELTA_FALLBACK_DONE = "delta_fallback_done"
+    private const val KEY_DELTA_SYNTHESIZED = "delta_synthesized"
     private const val KEY_ACCELERATE = "accelerate_download"
     private const val MIN_FREE_SPACE = 64L * 1024 * 1024
+    private const val DELTA_STAGE_DOWNLOAD = "下载补丁"
+    private const val DELTA_STAGE_APPLY = "合成"
+    private const val DELTA_STAGE_VERIFY = "校验"
+    private const val DELTA_STAGE_INSTALL = "安装"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(ApkUpdateState())
@@ -139,6 +162,9 @@ object CompanionApkUpdater {
     private val installing = AtomicBoolean(false)
     @Volatile private var appContext: Context? = null
     @Volatile private var progressJob: Job? = null
+    @Volatile private var deltaApplyCancelled: Boolean = false
+    private var deltaWorkJob: Job? = null
+    private val deltaWorkRunning = AtomicBoolean(false)
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -339,6 +365,7 @@ object CompanionApkUpdater {
         if (record == null || !CompanionVersion.isNewer(record.version, BuildConfig.VERSION_NAME)) {
             progressJob?.cancel()
         }
+        if (record != null && record.isDeltaPatch && !record.ready) DeltaUpdateService.start(app)
         flow(app).resume(allowAutoInstall = false)
     }
 
@@ -369,15 +396,58 @@ object CompanionApkUpdater {
             )
             return
         }
-        val record = PendingApkUpdate(
-            version = version,
-            url = url,
-            name = safeFileName(name, version),
-            size = result.downloadSize.coerceAtLeast(0L),
-            sha256 = sha256,
-            sha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
-            attemptId = attemptId,
+        val descriptor = if (result.patchUrl.isNotBlank() || result.patchAssetName.isNotBlank()) {
+            DeltaPatchDescriptor(
+                baseVersion = result.patchBaseVersion,
+                patchAssetName = result.patchAssetName.trim(),
+                patchUrl = result.patchUrl.trim(),
+                patchSha256 = result.patchSha256.trim().lowercase(),
+                patchSize = result.patchSize,
+                targetApkSha256 = result.patchTargetSha256.trim().lowercase(),
+            )
+        } else null
+        val baseApkSize = installedApkFile(app)?.takeIf { it.isFile }?.length() ?: 0L
+        val availableBytes = runCatching { downloadDir(app).usableSpace }.getOrDefault(0L)
+        val decision = DeltaUpdatePolicy.decide(
+            descriptor = descriptor,
+            currentVersion = BuildConfig.VERSION_NAME,
+            targetVersion = version,
+            expectedTargetSha256 = sha256,
+            baseApkSize = baseApkSize,
+            targetApkSize = result.downloadSize.coerceAtLeast(0L),
+            availableBytes = availableBytes,
+            maxHeapBytes = Runtime.getRuntime().maxMemory(),
         )
+        val record = if (decision.useDelta && descriptor != null) {
+            DeltaUpdateService.start(app)
+            PendingApkUpdate(
+                version = version,
+                url = descriptor.patchUrl,
+                name = safePatchFileName(descriptor.patchAssetName, version),
+                size = descriptor.patchSize,
+                sha256 = descriptor.patchSha256,
+                sha256Source = "GitHub Release patches.json",
+                attemptId = attemptId,
+                downloadKind = DOWNLOAD_KIND_PATCH,
+                fullUrl = url,
+                fullName = safeFileName(name, version),
+                fullSize = result.downloadSize.coerceAtLeast(0L),
+                deltaBaseVersion = descriptor.baseVersion,
+                deltaTargetSha256 = descriptor.targetApkSha256,
+            )
+        } else {
+            PendingApkUpdate(
+                version = version,
+                url = url,
+                name = safeFileName(name, version),
+                size = result.downloadSize.coerceAtLeast(0L),
+                sha256 = sha256,
+                sha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
+                attemptId = attemptId,
+                deltaFallbackReason = decision.fallbackReason,
+                deltaFallbackDone = true,
+            )
+        }
         flow(app).prepare(record)
     }
 
@@ -443,6 +513,9 @@ object CompanionApkUpdater {
     )
 
     private fun cancelDownloadInternal(app: Context) {
+        deltaApplyCancelled = true
+        deltaWorkJob?.cancel()
+        deltaWorkJob = null
         progressJob?.cancel()
         progressJob = null
         val record = readRecord(app)
@@ -450,6 +523,7 @@ object CompanionApkUpdater {
         removeDownloadTask(app, id)
         deletePendingArtifacts(app, record)
         flow(app).cancel()
+        DeltaUpdateService.stop(app)
     }
 
     private fun installInternal(app: Context) {
@@ -479,6 +553,10 @@ object CompanionApkUpdater {
                 packageSize = file.length(),
                 sourceLabel = (record?.sourceLabel ?: current.sourceLabel).ifBlank { UpdateDownloadSourceKind.DIRECT.label },
                 attemptId = record?.attemptId ?: current.attemptId,
+                deltaActive = record?.deltaSynthesized == true || record?.isDeltaPatch == true,
+                deltaStageLabel = if (record?.deltaSynthesized == true) DELTA_STAGE_INSTALL else if (record?.isDeltaPatch == true) DELTA_STAGE_DOWNLOAD else "",
+                deltaFallbackReason = record?.deltaFallbackReason ?: current.deltaFallbackReason,
+                deltaFullSize = record?.fullSize ?: current.deltaFullSize,
             )
             return
         }
@@ -500,6 +578,10 @@ object CompanionApkUpdater {
             packageSize = file.length(),
             sourceLabel = record?.sourceLabel ?: current.sourceLabel,
             attemptId = record?.attemptId ?: current.attemptId,
+            deltaActive = record?.deltaSynthesized == true || record?.isDeltaPatch == true,
+            deltaStageLabel = if (record?.deltaSynthesized == true) DELTA_STAGE_INSTALL else if (record?.isDeltaPatch == true) DELTA_STAGE_VERIFY else "",
+            deltaFallbackReason = record?.deltaFallbackReason ?: current.deltaFallbackReason,
+            deltaFullSize = record?.fullSize ?: current.deltaFullSize,
         )
         if (!verifying.compareAndSet(false, true)) return
         try {
@@ -697,9 +779,16 @@ object CompanionApkUpdater {
         removeDownloadTask(app, pending.downloadId)
         val request = runCatching {
             val baseRequest = DownloadManager.Request(Uri.parse(pending.url))
-                .setTitle("伴星 v${pending.version}")
-                .setDescription(if (resumeOffset > 0L) "正在断点续传更新安装包" else "正在下载更新安装包")
-                .setMimeType("application/vnd.android.package-archive")
+                .setTitle(if (pending.isDeltaPatch) "伴星增量补丁 v${pending.version}" else "伴星 v${pending.version}")
+                .setDescription(
+                    when {
+                        pending.isDeltaPatch && resumeOffset > 0L -> "正在断点续传增量补丁"
+                        pending.isDeltaPatch -> "正在下载增量补丁"
+                        resumeOffset > 0L -> "正在断点续传更新安装包"
+                        else -> "正在下载更新安装包"
+                    },
+                )
+                .setMimeType(if (pending.isDeltaPatch) "application/octet-stream" else "application/vnd.android.package-archive")
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 .setAllowedOverMetered(true)
                 .setAllowedOverRoaming(false)
@@ -740,7 +829,12 @@ object CompanionApkUpdater {
             phase = ApkUpdatePhase.DOWNLOADING,
             version = updated.version,
             message = updated.sourceNotice.ifBlank {
-                if (resumeOffset > 0L) "正在断点续传更新包…" else "正在下载更新包…"
+                when {
+                    updated.isDeltaPatch && resumeOffset > 0L -> "正在断点续传增量补丁…"
+                    updated.isDeltaPatch -> "正在下载增量补丁…"
+                    resumeOffset > 0L -> "正在断点续传更新包…"
+                    else -> "正在下载更新包…"
+                }
             },
             bytesDownloaded = resumeOffset,
             totalBytes = updated.size,
@@ -753,6 +847,11 @@ object CompanionApkUpdater {
             sourceNotice = updated.sourceNotice,
             speedBytesPerSec = 0L,
             attemptId = updated.attemptId,
+            deltaActive = updated.isDeltaPatch,
+            deltaStageLabel = if (updated.isDeltaPatch) DELTA_STAGE_DOWNLOAD else "",
+            deltaFallbackReason = updated.deltaFallbackReason,
+            deltaPatchSize = if (updated.isDeltaPatch) updated.size else 0L,
+            deltaFullSize = updated.fullSize,
         )
         pollProgress(app, updated)
     }
@@ -833,7 +932,7 @@ object CompanionApkUpdater {
                 _state.update {
                     if (it.downloadId == id) it.copy(
                         phase = ApkUpdatePhase.DOWNLOADING,
-                        message = transferStatus?.text ?: "正在下载更新包…",
+                        message = transferStatus?.text ?: if (pending.isDeltaPatch) "正在下载增量补丁…" else "正在下载更新包…",
                         waitingNetwork = transferStatus?.waiting == true,
                         paused = transferStatus?.paused == true,
                         bytesDownloaded = bytes,
@@ -841,6 +940,11 @@ object CompanionApkUpdater {
                         sourceLabel = sourceLabel.ifBlank { it.sourceLabel },
                         sourceNotice = pending.sourceNotice,
                         speedBytesPerSec = lastSpeed,
+                        deltaActive = pending.isDeltaPatch,
+                        deltaStageLabel = if (pending.isDeltaPatch) DELTA_STAGE_DOWNLOAD else "",
+                        deltaFallbackReason = pending.deltaFallbackReason,
+                        deltaPatchSize = if (pending.isDeltaPatch) pending.size else 0L,
+                        deltaFullSize = pending.fullSize,
                     ) else it
                 }
                 if (lastSpeed > 0L && now - lastPersistNanos >= 1_000_000_000L) {
@@ -890,7 +994,12 @@ object CompanionApkUpdater {
                 _state.value = ApkUpdateState(
                     phase = ApkUpdatePhase.DOWNLOADING,
                     version = pending.version,
-                    message = transferStatus?.text ?: if (resumeOffset > 0L) "正在断点续传更新包…" else "正在下载更新包…",
+                    message = transferStatus?.text ?: when {
+                        pending.isDeltaPatch && resumeOffset > 0L -> "正在断点续传增量补丁…"
+                        pending.isDeltaPatch -> "正在下载增量补丁…"
+                        resumeOffset > 0L -> "正在断点续传更新包…"
+                        else -> "正在下载更新包…"
+                    },
                     waitingNetwork = transferStatus?.waiting == true,
                     paused = transferStatus?.paused == true,
                     bytesDownloaded = shownBytes,
@@ -904,6 +1013,11 @@ object CompanionApkUpdater {
                     sourceNotice = pending.sourceNotice,
                     speedBytesPerSec = pending.lastSpeedBytesPerSec,
                     attemptId = pending.attemptId,
+                    deltaActive = pending.isDeltaPatch,
+                    deltaStageLabel = if (pending.isDeltaPatch) DELTA_STAGE_DOWNLOAD else "",
+                    deltaFallbackReason = pending.deltaFallbackReason,
+                    deltaPatchSize = if (pending.isDeltaPatch) pending.size else 0L,
+                    deltaFullSize = pending.fullSize,
                 )
                 pollProgress(app, pending)
             }
@@ -912,6 +1026,10 @@ object CompanionApkUpdater {
 
     private fun verifyDownloaded(app: Context, pending: PendingApkUpdate, allowAutoInstall: Boolean) {
         if (!isCurrentPending(app, pending)) return
+        if (pending.isDeltaPatch) {
+            startDeltaVerification(app, pending, allowAutoInstall)
+            return
+        }
         // Single-flight: broadcast, polling loop and onResume share one verification.
         if (!verifying.compareAndSet(false, true)) return
         try {
@@ -1028,6 +1146,10 @@ object CompanionApkUpdater {
             packageSize = file.length(),
             sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
             attemptId = record.attemptId,
+            deltaActive = record.deltaSynthesized || record.isDeltaPatch,
+            deltaStageLabel = if (record.deltaSynthesized) DELTA_STAGE_INSTALL else "",
+            deltaFallbackReason = record.deltaFallbackReason,
+            deltaFullSize = record.fullSize,
         )
     }
 
@@ -1045,6 +1167,10 @@ object CompanionApkUpdater {
             packageSize = file.length(),
             sourceLabel = record.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
             attemptId = record.attemptId,
+            deltaActive = record.deltaSynthesized || record.isDeltaPatch,
+            deltaStageLabel = if (record.deltaSynthesized) DELTA_STAGE_INSTALL else "",
+            deltaFallbackReason = record.deltaFallbackReason,
+            deltaFullSize = record.fullSize,
         )
         Handler(Looper.getMainLooper()).post {
             val opened = runCatching {
@@ -1078,6 +1204,253 @@ object CompanionApkUpdater {
         )
     }
 
+    /**
+     * Incremental update tail: verify the downloaded patch, reconstruct the target APK from the
+     * installed base APK with a bounded-memory streaming codec, verify the reconstructed APK with
+     * the existing package/version/signature/SHA checks, then reuse the normal READY/install path.
+     * Any failure discards temp files and converts the record to a full-APK fallback download.
+     */
+    private fun startDeltaVerification(app: Context, pending: PendingApkUpdate, allowAutoInstall: Boolean) {
+        if (!deltaWorkRunning.compareAndSet(false, true)) return
+        deltaApplyCancelled = false
+        deltaWorkJob = scope.launch(Dispatchers.IO) {
+            val finalName = safeFileName(pending.fullName, pending.version)
+            val finalFile = File(downloadDir(app), finalName)
+            val tempFile = File(downloadDir(app), "$finalName.delta.tmp")
+            var keepOutput = false
+            try {
+                if (!isCurrentPending(app, pending) || deltaApplyCancelled) return@launch
+                _state.value = ApkUpdateState(
+                    phase = ApkUpdatePhase.VERIFYING,
+                    version = pending.version,
+                    message = "正在校验增量补丁…",
+                    bytesDownloaded = pending.size,
+                    totalBytes = pending.size,
+                    downloadId = pending.downloadId,
+                    apkPath = pending.apkPath,
+                    expectedSha256 = pending.deltaTargetSha256,
+                    expectedSha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
+                    packageSize = pending.fullSize,
+                    sourceLabel = pending.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label },
+                    sourceNotice = pending.sourceNotice,
+                    attemptId = pending.attemptId,
+                    deltaActive = true,
+                    deltaStageLabel = DELTA_STAGE_VERIFY,
+                    deltaPatchSize = pending.size,
+                    deltaFullSize = pending.fullSize,
+                )
+                val patchFile = if (pending.resumeOffset > 0L) {
+                    assembleResumedApk(app, pending)
+                } else {
+                    resolveDownloadedFile(app, pending)
+                }
+                if (patchFile == null || !patchFile.isFile || patchFile.length() <= 0L) {
+                    handleDeltaFailure(app, pending, "补丁文件缺失或损坏，正在回退完整更新")
+                    return@launch
+                }
+                if (pending.size > 0L && patchFile.length() != pending.size) {
+                    handleDeltaFailure(app, pending, "补丁大小与清单不一致，正在回退完整更新")
+                    return@launch
+                }
+                if (!UpdateMultiSourcePolicy.isValidExpectedSha256(pending.sha256) ||
+                    !sha256File(patchFile).equals(pending.sha256, ignoreCase = true)
+                ) {
+                    handleDeltaFailure(app, pending, "补丁 SHA-256 校验失败，正在回退完整更新")
+                    return@launch
+                }
+                if (!UpdateMultiSourcePolicy.isValidExpectedSha256(pending.deltaTargetSha256) ||
+                    pending.fullUrl.isBlank() || pending.fullName.isBlank() || pending.fullSize <= 0L
+                ) {
+                    handleDeltaFailure(app, pending, "增量补丁元数据不完整，正在回退完整更新")
+                    return@launch
+                }
+                val baseApk = installedApkFile(app)?.takeIf { it.isFile && it.length() > 0L }
+                if (baseApk == null) {
+                    handleDeltaFailure(app, pending, "已安装的基础安装包不可用，正在回退完整更新")
+                    return@launch
+                }
+                if (deltaApplyCancelled || !isCurrentPending(app, pending)) return@launch
+                runCatching { if (tempFile.exists()) tempFile.delete() }
+                _state.update { state ->
+                    if (state.version == pending.version && state.attemptId == pending.attemptId) state.copy(
+                        phase = ApkUpdatePhase.VERIFYING,
+                        message = "正在用补丁合成新安装包…",
+                        bytesDownloaded = 0L,
+                        totalBytes = pending.fullSize.coerceAtLeast(0L),
+                        deltaActive = true,
+                        deltaStageLabel = DELTA_STAGE_APPLY,
+                        deltaPatchSize = pending.size,
+                        deltaFullSize = pending.fullSize,
+                        expectedSha256 = pending.deltaTargetSha256,
+                        expectedSha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
+                    ) else state
+                }
+                var lastProgressNanos = 0L
+                val applyResult = DeltaPatchCodec.applyPatch(
+                    baseFile = baseApk,
+                    patchFile = patchFile,
+                    outputFile = tempFile,
+                    onProgress = { done, total ->
+                        val now = System.nanoTime()
+                        if (done == total || now - lastProgressNanos >= 200_000_000L) {
+                            lastProgressNanos = now
+                            _state.update { state ->
+                                if (state.version == pending.version && state.attemptId == pending.attemptId) state.copy(
+                                    phase = ApkUpdatePhase.VERIFYING,
+                                    deltaActive = true,
+                                    deltaStageLabel = DELTA_STAGE_APPLY,
+                                    bytesDownloaded = done,
+                                    totalBytes = total,
+                                ) else state
+                            }
+                        }
+                    },
+                    isCancelled = { deltaApplyCancelled || !isCurrentPending(app, pending) },
+                )
+                if (deltaApplyCancelled || !isCurrentPending(app, pending)) return@launch
+                if (!applyResult.targetSha256.equals(pending.deltaTargetSha256, ignoreCase = true)) {
+                    handleDeltaFailure(app, pending, "合成安装包 SHA-256 校验失败，正在回退完整更新")
+                    return@launch
+                }
+                runCatching { if (finalFile.exists()) finalFile.delete() }
+                val moved = tempFile.renameTo(finalFile)
+                if (!moved) {
+                    runCatching { tempFile.copyTo(finalFile, overwrite = true) }
+                    runCatching { tempFile.delete() }
+                }
+                if (!finalFile.isFile || finalFile.length() != pending.fullSize) {
+                    runCatching { finalFile.delete() }
+                    handleDeltaFailure(app, pending, "合成安装包写入不完整，正在回退完整更新")
+                    return@launch
+                }
+                _state.update { state ->
+                    if (state.version == pending.version && state.attemptId == pending.attemptId) state.copy(
+                        phase = ApkUpdatePhase.VERIFYING,
+                        message = "正在校验合成安装包的 SHA-256、包名、版本与签名…",
+                        bytesDownloaded = finalFile.length(),
+                        totalBytes = finalFile.length(),
+                        expectedSha256 = pending.deltaTargetSha256,
+                        expectedSha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
+                        deltaActive = true,
+                        deltaStageLabel = DELTA_STAGE_VERIFY,
+                    ) else state
+                }
+                val fullPending = pending.copy(
+                    downloadKind = DOWNLOAD_KIND_APK,
+                    url = pending.fullUrl,
+                    name = finalName,
+                    size = pending.fullSize.coerceAtLeast(0L),
+                    sha256 = pending.deltaTargetSha256,
+                    sha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
+                    downloadId = -1L,
+                    apkPath = finalFile.absolutePath,
+                    ready = false,
+                    verifiedSize = 0L,
+                    verifiedMtime = 0L,
+                    verifiedSha = "",
+                    selectedUrl = "",
+                    sourceKind = UpdateDownloadSourceKind.DIRECT.id,
+                    sourceLabel = "增量合成（补丁下载 ${formatBytes(pending.size)}）",
+                    sources = emptyList(),
+                    failedSourceUrls = emptyList(),
+                    resumeOffset = 0L,
+                    resumeBasePath = "",
+                    resumePartPath = "",
+                    resumeSourceUrl = "",
+                    sourceNotice = "",
+                    deltaFallbackReason = "",
+                    deltaFallbackDone = true,
+                    deltaSynthesized = true,
+                )
+                val problem = verifyFile(app, fullPending, finalFile)
+                if (problem != null) {
+                    runCatching { finalFile.delete() }
+                    handleDeltaFailure(app, pending, "增量合成安装包校验失败：$problem，正在回退完整更新")
+                    return@launch
+                }
+                if (!isCurrentPending(app, pending)) {
+                    runCatching { finalFile.delete() }
+                    return@launch
+                }
+                keepOutput = true
+                removeDownloadTask(app, pending.downloadId)
+                deletePatchDownloadArtifacts(app, pending)
+                val verified = markVerified(app, fullPending, finalFile)
+                if (verified == null) {
+                    runCatching { finalFile.delete() }
+                    return@launch
+                }
+                val readyMessage = if (allowAutoInstall) {
+                    "增量合成安装包已通过校验，正在打开系统安装器…"
+                } else {
+                    "增量合成安装包已通过校验，点击「立即安装」继续"
+                }
+                publishReady(verified, finalFile, readyMessage)
+                if (allowAutoInstall) install(app)
+            } catch (cancelled: CancellationException) {
+                runCatching { if (tempFile.exists()) tempFile.delete() }
+            } catch (cancelled: DeltaPatchCancelledException) {
+                runCatching { if (tempFile.exists()) tempFile.delete() }
+            } catch (failure: Throwable) {
+                runCatching { if (tempFile.exists()) tempFile.delete() }
+                if (!keepOutput) runCatching { if (finalFile.exists()) finalFile.delete() }
+                if (!deltaApplyCancelled) {
+                    handleDeltaFailure(
+                        app,
+                        pending,
+                        "补丁合成失败：${failure.message ?: failure.javaClass.simpleName}，正在回退完整更新",
+                    )
+                }
+            } finally {
+                deltaWorkRunning.set(false)
+                deltaWorkJob = null
+            }
+        }
+    }
+
+    private fun handleDeltaFailure(app: Context, pending: PendingApkUpdate, message: String) {
+        flow(app).handleDownloadOrVerifyFailure(
+            message,
+            pending.version,
+            pending.sha256,
+            allowMirrorRetry = false,
+            expectedAttemptId = pending.attemptId,
+            expectedDownloadId = pending.downloadId,
+        )
+    }
+
+    private fun installedApkFile(app: Context): File? = runCatching {
+        val info = app.packageManager.getPackageInfo(app.packageName, 0)
+        info.applicationInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let(::File)
+    }.getOrNull()
+
+    private fun safePatchFileName(raw: String, version: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\')
+        val safe = base.replace(Regex("[^A-Za-z0-9._+-]"), "_")
+        return if (safe.isNotBlank() && !safe.contains("..")) safe
+        else "BanXing-${version.replace(Regex("[^A-Za-z0-9._+-]"), "_")}-delta.astp"
+    }
+
+    private fun deletePatchDownloadArtifacts(app: Context, record: PendingApkUpdate) {
+        val dir = downloadDir(app)
+        val files = listOfNotNull(
+            record.apkPath.takeIf { it.isNotBlank() }?.let(::File),
+            record.resumeBasePath.takeIf { it.isNotBlank() }?.let(::File),
+            record.resumePartPath.takeIf { it.isNotBlank() }?.let(::File),
+            record.name.takeIf { it.isNotBlank() }?.let { File(dir, it) },
+            record.name.takeIf { it.isNotBlank() }?.let { File(dir, it + ".resume") },
+            record.name.takeIf { it.isNotBlank() }?.let { File(dir, it + ".assemble") },
+            deltaTempFile(app, record),
+        ).distinctBy { it.absolutePath }
+        files.forEach { file -> runCatching { if (file.exists()) file.delete() } }
+    }
+
+    private fun deltaTempFile(app: Context, record: PendingApkUpdate?): File? {
+        if (record == null) return null
+        val baseName = record.fullName.ifBlank { record.name }.takeIf { it.isNotBlank() } ?: return null
+        return File(downloadDir(app), "$baseName.delta.tmp")
+    }
+
     private fun fail(
         app: Context,
         message: String,
@@ -1104,6 +1477,7 @@ object CompanionApkUpdater {
             error = message,
             expectedSha256 = sha256,
             attemptId = attemptId.ifBlank { record?.attemptId ?: state.attemptId },
+            deltaFallbackReason = record?.deltaFallbackReason.orEmpty(),
         )
     }
 
@@ -1119,6 +1493,8 @@ object CompanionApkUpdater {
             record?.name?.takeIf { it.isNotBlank() }?.let { File(downloadDir(app), it) },
             record?.name?.takeIf { it.isNotBlank() }?.let { File(dir, it + ".resume") },
             record?.name?.takeIf { it.isNotBlank() }?.let { File(dir, it + ".assemble") },
+            deltaTempFile(app, record),
+            record?.fullName?.takeIf { it.isNotBlank() }?.let { File(dir, safeFileName(it, record.version)) },
         ).distinctBy { it.absolutePath }
         files.forEach { file -> runCatching { if (file.exists()) file.delete() } }
     }
@@ -1139,6 +1515,8 @@ object CompanionApkUpdater {
             record.name.takeIf { it.isNotBlank() }?.let { File(dir, it) },
             record.name.takeIf { it.isNotBlank() }?.let { File(dir, it + ".resume") },
             record.name.takeIf { it.isNotBlank() }?.let { File(dir, it + ".assemble") },
+            deltaTempFile(app, record),
+            record.fullName.takeIf { it.isNotBlank() }?.let { File(dir, safeFileName(it, record.version)) },
         ).distinctBy { it.absolutePath }
         files.forEach { file -> runCatching { if (file.exists()) file.delete() } }
     }
@@ -1426,6 +1804,15 @@ object CompanionApkUpdater {
             resumePartPath = p.getString(KEY_RESUME_PART_PATH, "").orEmpty(),
             resumeSourceUrl = p.getString(KEY_RESUME_SOURCE_URL, "").orEmpty(),
             sourceNotice = p.getString(KEY_SOURCE_NOTICE, "").orEmpty(),
+            downloadKind = p.getString(KEY_DOWNLOAD_KIND, DOWNLOAD_KIND_APK).orEmpty().ifBlank { DOWNLOAD_KIND_APK },
+            fullUrl = p.getString(KEY_FULL_URL, "").orEmpty(),
+            fullName = p.getString(KEY_FULL_NAME, "").orEmpty(),
+            fullSize = p.getLong(KEY_FULL_SIZE, 0L),
+            deltaBaseVersion = p.getString(KEY_DELTA_BASE_VERSION, "").orEmpty(),
+            deltaTargetSha256 = p.getString(KEY_DELTA_TARGET_SHA256, "").orEmpty(),
+            deltaFallbackReason = p.getString(KEY_DELTA_FALLBACK_REASON, "").orEmpty(),
+            deltaFallbackDone = p.getBoolean(KEY_DELTA_FALLBACK_DONE, false),
+            deltaSynthesized = p.getBoolean(KEY_DELTA_SYNTHESIZED, false),
         )
     }
 
@@ -1456,6 +1843,15 @@ object CompanionApkUpdater {
             .putString(KEY_RESUME_PART_PATH, record.resumePartPath)
             .putString(KEY_RESUME_SOURCE_URL, record.resumeSourceUrl)
             .putString(KEY_SOURCE_NOTICE, record.sourceNotice)
+            .putString(KEY_DOWNLOAD_KIND, record.downloadKind)
+            .putString(KEY_FULL_URL, record.fullUrl)
+            .putString(KEY_FULL_NAME, record.fullName)
+            .putLong(KEY_FULL_SIZE, record.fullSize)
+            .putString(KEY_DELTA_BASE_VERSION, record.deltaBaseVersion)
+            .putString(KEY_DELTA_TARGET_SHA256, record.deltaTargetSha256)
+            .putString(KEY_DELTA_FALLBACK_REASON, record.deltaFallbackReason)
+            .putBoolean(KEY_DELTA_FALLBACK_DONE, record.deltaFallbackDone)
+            .putBoolean(KEY_DELTA_SYNTHESIZED, record.deltaSynthesized)
             .commit()
         if (!committed) return false
         val saved = readRecord(app) ?: return false
@@ -1500,4 +1896,13 @@ internal fun pendingRecordMatches(expected: PendingApkUpdate, saved: PendingApkU
         saved.resumeBasePath == expected.resumeBasePath &&
         saved.resumePartPath == expected.resumePartPath &&
         saved.resumeSourceUrl == expected.resumeSourceUrl &&
-        saved.sourceNotice == expected.sourceNotice
+        saved.sourceNotice == expected.sourceNotice &&
+        saved.downloadKind == expected.downloadKind &&
+        saved.fullUrl == expected.fullUrl &&
+        saved.fullName == expected.fullName &&
+        saved.fullSize == expected.fullSize &&
+        saved.deltaBaseVersion == expected.deltaBaseVersion &&
+        saved.deltaTargetSha256 == expected.deltaTargetSha256 &&
+        saved.deltaFallbackReason == expected.deltaFallbackReason &&
+        saved.deltaFallbackDone == expected.deltaFallbackDone &&
+        saved.deltaSynthesized == expected.deltaSynthesized
