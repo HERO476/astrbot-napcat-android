@@ -10,4 +10,11 @@ object UpdateCheckSchedule {
         if (nowMillis < lastAttemptAtMillis) return true
         return nowMillis - lastAttemptAtMillis >= INTERVAL_MILLIS
     }
+
+    /**
+     * A persisted "update available" result with a missing/malformed SHA-256 must not be reused
+     * under the 24h throttle; force a fresh check so newly available API digest / .sha256 applies.
+     */
+    fun needsShaRefresh(hasUpdate: Boolean, expectedSha256: String?): Boolean =
+        hasUpdate && !UpdateMultiSourcePolicy.isValidExpectedSha256(expectedSha256.orEmpty())
 }

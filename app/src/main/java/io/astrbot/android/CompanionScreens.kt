@@ -2426,13 +2426,13 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                     if (UpdateMultiSourcePolicy.isValidExpectedSha256(r.expectedSha256)) {
                         StatusLine(
                             "SHA-256 校验",
-                            "Release .sha256 资产已提供（${r.expectedSha256.trim().take(12)}…）",
+                            "Release 校验值已提供（API digest / Release .sha256 资产已提供，${r.expectedSha256.trim().take(12)}…）",
                             true,
                         )
                     } else {
                         StatusLine(
                             "SHA-256 校验",
-                            "SHA-256 缺失或格式非法（需 64 位十六进制，Release .sha256 或内置校验清单），将拒绝下载",
+                            "SHA-256 缺失或格式非法（需 64 位十六进制，Release API digest / .sha256 或内置校验清单），将拒绝下载",
                             false,
                         )
                     }

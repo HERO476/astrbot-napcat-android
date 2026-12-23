@@ -116,11 +116,16 @@ internal class CompanionReleaseFetcher(
         val hasUpdate = CompanionVersion.isNewer(tag, currentVersion)
         val selectedApk = if (hasUpdate) CompanionReleaseAssetSelector.selectArm64Apk(best.assets) else null
         val checksumUrl = selectedApk?.checksumUrl.orEmpty()
-        val expectedSha256 = if (checksumUrl.isNotBlank()) {
+        // GitHub Release API asset `digest` (sha256:<hex>) is authoritative and needs no second
+        // request (which may hit release-assets.githubusercontent.com after a 302). Fall back to
+        // downloading the .sha256 asset body only when the API digest is absent/invalid.
+        val apiDigestSha256 = selectedApk?.digestSha256.orEmpty()
+        val checksumFromAsset = if (apiDigestSha256.isBlank() && checksumUrl.isNotBlank()) {
             fetchChecksum(checksumUrl, selectedApk?.name)
         } else {
             ""
         }
+        val expectedSha256 = apiDigestSha256.ifBlank { checksumFromAsset }
         val patchAsset = if (hasUpdate && selectedApk != null) {
             best.assets.firstOrNull { DeltaPatchManifest.isManifestAsset(it.name) }
         } else null
@@ -191,7 +196,14 @@ internal class CompanionReleaseFetcher(
             val name = item.optString("name").trim()
             val url = item.optString("browser_download_url").trim()
             if (name.isBlank() || url.isBlank()) continue
-            result.add(CompanionReleaseAsset(name = name, downloadUrl = url, size = item.optLong("size", 0L)))
+            result.add(
+                CompanionReleaseAsset(
+                    name = name,
+                    downloadUrl = url,
+                    size = item.optLong("size", 0L),
+                    digest = item.optString("digest").trim(),
+                ),
+            )
         }
         return result
     }

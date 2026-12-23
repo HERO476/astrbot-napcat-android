@@ -363,6 +363,8 @@ class CompanionUpdateRepository(private val context: Context) {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .build()
     }
     private val client by clientDelegate

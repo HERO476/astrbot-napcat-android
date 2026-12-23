@@ -4,6 +4,8 @@ data class CompanionReleaseAsset(
     val name: String,
     val downloadUrl: String,
     val size: Long = 0L,
+    /** GitHub Release API asset `digest`, e.g. `sha256:<64-hex>`. */
+    val digest: String = "",
 )
 
 data class SelectedCompanionApk(
@@ -12,6 +14,8 @@ data class SelectedCompanionApk(
     val size: Long,
     val checksumName: String? = null,
     val checksumUrl: String? = null,
+    /** SHA-256 from the GitHub API asset `digest` field, when present and valid. */
+    val digestSha256: String = "",
 )
 
 /** Selects the arm64-v8a APK asset from a Release and its optional `.sha256` checksum asset. */
@@ -30,7 +34,23 @@ object CompanionReleaseAssetSelector {
             size = apk.size.coerceAtLeast(0L),
             checksumName = checksum?.name,
             checksumUrl = checksum?.downloadUrl,
+            digestSha256 = parseAssetDigest(apk.digest).orEmpty(),
         )
+    }
+
+    /**
+     * Parses GitHub Release API asset `digest` (e.g. "sha256:<64-hex>"). Returns lowercase 64-hex
+     * only for SHA-256; other algorithms / malformed values return null. Bare 64-hex is also accepted.
+     */
+    fun parseAssetDigest(digest: String?): String? {
+        val value = digest?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        val hex = when {
+            value.startsWith("sha256:", ignoreCase = true) -> value.substring("sha256:".length).trim()
+            value.length == 64 -> value
+            else -> return null
+        }.lowercase()
+        return hex.takeIf { Regex("^[a-f0-9]{64}$").matches(it) }
     }
 
     fun selectChecksumAsset(apkName: String, assets: List<CompanionReleaseAsset>): CompanionReleaseAsset? {

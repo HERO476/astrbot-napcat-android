@@ -119,7 +119,11 @@ object CompanionUpdateRuntime {
         val current = _state.value
         val now = System.currentTimeMillis()
         if (auto && !current.autoCheckEnabled) return@withLock null
-        if (auto && !UpdateCheckSchedule.isDue(current.lastAttemptAtMillis, now, current.autoCheckEnabled)) {
+        val needsShaRefresh = UpdateCheckSchedule.needsShaRefresh(
+            current.hasUpdate,
+            current.result?.expectedSha256.orEmpty(),
+        )
+        if (auto && !needsShaRefresh && !UpdateCheckSchedule.isDue(current.lastAttemptAtMillis, now, current.autoCheckEnabled)) {
             return@withLock null
         }
         UpdateCheckRunner.run(
