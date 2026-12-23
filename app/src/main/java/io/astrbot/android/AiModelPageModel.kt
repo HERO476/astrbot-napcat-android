@@ -226,6 +226,75 @@ internal fun decodeAddedModelIds(raw: String?): Set<String> {
     }.getOrDefault(emptySet())
 }
 
+internal enum class ModelVisionCapability(val label: String) {
+    SUPPORTED("支持图片"),
+    UNSUPPORTED("不支持图片"),
+    UNDECLARED("图片能力未声明"),
+}
+
+/**
+ * Three-state vision capability matching AstrBot 4.29.3 semantics:
+ * - explicit non-empty modalities containing "image" -> SUPPORTED;
+ * - explicit non-empty modalities without "image" (e.g. ["text","tool_use"]) -> UNSUPPORTED;
+ * - missing / null / empty modalities -> UNDECLARED (AstrBot does not filter images by default).
+ */
+internal fun modelVisionCapability(model: ProviderModelItem): ModelVisionCapability {
+    val extra = model.extra
+    if (!extra.has("modalities") || extra.isNull("modalities")) return ModelVisionCapability.UNDECLARED
+    return when (val raw = extra.opt("modalities")) {
+        is JSONArray -> {
+            if (raw.length() == 0) return ModelVisionCapability.UNDECLARED
+            val hasNonBlank = (0 until raw.length()).any { raw.optString(it).isNotBlank() }
+            if (!hasNonBlank) return ModelVisionCapability.UNDECLARED
+            if (modelModalitiesContainImage(raw)) ModelVisionCapability.SUPPORTED else ModelVisionCapability.UNSUPPORTED
+        }
+        is String -> {
+            val tokens = raw.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) return ModelVisionCapability.UNDECLARED
+            if (tokens.contains("image")) ModelVisionCapability.SUPPORTED else ModelVisionCapability.UNSUPPORTED
+        }
+        else -> ModelVisionCapability.UNDECLARED
+    }
+}
+
+/** True only when the model config explicitly declares the "image" modality. */
+internal fun modelSupportsImage(model: ProviderModelItem): Boolean =
+    modelVisionCapability(model) == ModelVisionCapability.SUPPORTED
+
+internal fun modelModalitiesContainImage(modalities: JSONArray?): Boolean {
+    if (modalities == null) return false
+    for (index in 0 until modalities.length()) {
+        if (modalities.optString(index).trim().equals("image", ignoreCase = true)) return true
+    }
+    return false
+}
+
+/**
+ * Writes AstrBot provider modalities while preserving existing non-image entries.
+ * Vision on -> ["text", "image", "tool_use"] by default; vision off -> ["text", "tool_use"].
+ */
+internal fun updatedModalities(existing: JSONArray?, supportsImage: Boolean): JSONArray {
+    val items = mutableListOf<String>()
+    if (existing != null) {
+        for (index in 0 until existing.length()) {
+            val value = existing.optString(index).trim()
+            if (value.isNotEmpty() && !value.equals("image", ignoreCase = true)) items.add(value)
+        }
+    }
+    if (items.isEmpty()) {
+        items.add("text")
+        items.add("tool_use")
+    } else {
+        if (items.none { it.equals("text", ignoreCase = true) }) items.add(0, "text")
+        if (items.none { it.equals("tool_use", ignoreCase = true) }) items.add("tool_use")
+    }
+    if (supportsImage) {
+        val textIndex = items.indexOfFirst { it.equals("text", ignoreCase = true) }
+        items.add((textIndex + 1).coerceIn(0, items.size), "image")
+    }
+    return JSONArray(items)
+}
+
 internal fun providerTypeLabel(type: String): String = when (type) {
     "anthropic_chat_completion" -> "Anthropic"
     "openai_chat_completion" -> "OpenAI 兼容"

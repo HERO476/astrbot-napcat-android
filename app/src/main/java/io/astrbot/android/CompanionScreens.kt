@@ -129,6 +129,11 @@ internal fun AiScreen(
     }
 
     val sourceList: @Composable () -> Unit = {
+        Text(
+            "看图说明：私聊、群聊 @机器人、群聊不 @只发图 三种场景的图片都会交给模型。模型图片能力分三态：支持图片 / 不支持图片（明确写入 modalities，如 [text, tool_use]）/ 未声明（旧配置缺少 modalities，按 AstrBot 默认不过滤图片）；请在「编辑模型」中明确选择并保存。明确不支持图片的模型收到图片会回复“当前模型不支持图片”，不会静默忽略；群聊纯 mface 表情仍跳过。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         if (groups.isEmpty()) {
             ManagerSection("AI 模型") {
                 Text("尚未添加模型", style = MaterialTheme.typography.titleMedium)
@@ -197,8 +202,9 @@ internal fun AiScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.weight(1f)) {
                                         Text(model.model.ifBlank { model.id }, style = MaterialTheme.typography.titleSmall)
+                                        val visionLabel = modelVisionCapability(model).label
                                         Text(
-                                            "${model.id} · ${if (model.enable) "已启用" else "已停用"}",
+                                            "${model.id} · ${if (model.enable) "已启用" else "已停用"} · $visionLabel",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (model.enable) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -484,6 +490,9 @@ private fun ExpandedAiEditor(
     var proxy by rememberSaveable(model.id) { mutableStateOf(source.proxy) }
     var key by rememberSaveable(model.id) { mutableStateOf("") }
     var enabled by rememberSaveable(model.id) { mutableStateOf(model.enable) }
+    val initialVisionCapability = modelVisionCapability(model)
+    var supportsImage by rememberSaveable(model.id) { mutableStateOf(initialVisionCapability == ModelVisionCapability.SUPPORTED) }
+    var visionTouched by rememberSaveable(model.id) { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     ManagerSection("模型详情 · ${model.id}") {
         Text("${source.provider} / ${source.id}", style = MaterialTheme.typography.bodySmall,
@@ -504,6 +513,27 @@ private fun ExpandedAiEditor(
             Text("启用该模型", Modifier.weight(1f))
             Switch(checked = enabled, onCheckedChange = { enabled = it }, enabled = !busy)
         }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("支持图片（视觉/多模态）", Modifier.weight(1f))
+            Switch(
+                checked = supportsImage,
+                onCheckedChange = { supportsImage = it; visionTouched = true },
+                enabled = !busy,
+            )
+        }
+        val shownCapability = when {
+            !visionTouched && initialVisionCapability == ModelVisionCapability.UNDECLARED -> "未声明（AstrBot 默认不过滤图片）"
+            supportsImage -> "支持图片（多模态）"
+            else -> "不支持图片（纯文本）"
+        }
+        StatusLine("图片能力", shownCapability, supportsImage)
+        if (!visionTouched && initialVisionCapability == ModelVisionCapability.UNDECLARED) {
+            TouchTextButton(enabled = !busy, onClick = { supportsImage = false; visionTouched = true }) {
+                Text("明确设为不支持图片（写入 modalities）")
+            }
+        }
+        Text("开启后保存会写入 modalities = [text, image, tool_use]；关闭/明确不支持会写入 [text, tool_use]；未声明时不改动原配置。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         StatusLine("当前密钥", repo.maskedKey(source.id), true)
         Text("保存时若 AstrBot 正在运行会先停止，写入读回后自动重启。", style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -523,7 +553,8 @@ private fun ExpandedAiEditor(
             } else {
                 scope.launch {
                     onBusyChange(true)
-                    val result = repo.saveModelEdit(source.id, model.id, modelId, apiBase, timeoutValue, proxy, enabled, key.takeIf { it.isNotBlank() })
+                    val visionOverride: Boolean? = if (visionTouched || initialVisionCapability != ModelVisionCapability.UNDECLARED) supportsImage else null
+                    val result = repo.saveModelEdit(source.id, model.id, modelId, apiBase, timeoutValue, proxy, enabled, key.takeIf { it.isNotBlank() }, supportsImage = visionOverride)
                     onBusyChange(false)
                     result.onSuccess {
                         key = ""
@@ -582,6 +613,9 @@ private fun ModelEditDialog(
     var proxy by rememberSaveable(model.id) { mutableStateOf(source.proxy) }
     var key by rememberSaveable(model.id) { mutableStateOf("") }
     var enabled by rememberSaveable(model.id) { mutableStateOf(model.enable) }
+    val initialVisionCapability = modelVisionCapability(model)
+    var supportsImage by rememberSaveable(model.id) { mutableStateOf(initialVisionCapability == ModelVisionCapability.SUPPORTED) }
+    var visionTouched by rememberSaveable(model.id) { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     AlertDialog(
         modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
@@ -601,6 +635,26 @@ private fun ModelEditDialog(
                     Text("启用该模型", Modifier.weight(1f))
                     Switch(checked = enabled, onCheckedChange = { enabled = it }, enabled = !working)
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("支持图片（视觉/多模态）", Modifier.weight(1f))
+                    Switch(
+                        checked = supportsImage,
+                        onCheckedChange = { supportsImage = it; visionTouched = true },
+                        enabled = !working,
+                    )
+                }
+                val shownCapability = when {
+                    !visionTouched && initialVisionCapability == ModelVisionCapability.UNDECLARED -> "未声明（旧配置缺 modalities，按 AstrBot 默认不过滤图片）"
+                    supportsImage -> "支持图片（写入 modalities 含 image）"
+                    else -> "不支持图片（写入 modalities = [text, tool_use]）"
+                }
+                Text("当前图片能力：$shownCapability",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (!visionTouched && initialVisionCapability == ModelVisionCapability.UNDECLARED) {
+                    TouchTextButton(enabled = !working, onClick = { supportsImage = false; visionTouched = true }) {
+                        Text("明确设为不支持图片（写入 modalities）")
+                    }
+                }
                 Text("当前密钥：${repo.maskedKey(source.id)}；保存时若 AstrBot 正在运行会先停止，写入读回后自动重启。",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -611,7 +665,8 @@ private fun ModelEditDialog(
                     ?: run { onDone("超时必须为数字"); return@TouchTextButton }
                 scope.launch {
                     working = true
-                    val result = repo.saveModelEdit(source.id, model.id, modelId, apiBase, timeoutValue, proxy, enabled, key.takeIf { it.isNotBlank() })
+                    val visionOverride: Boolean? = if (visionTouched || initialVisionCapability != ModelVisionCapability.UNDECLARED) supportsImage else null
+                    val result = repo.saveModelEdit(source.id, model.id, modelId, apiBase, timeoutValue, proxy, enabled, key.takeIf { it.isNotBlank() }, supportsImage = visionOverride)
                     working = false
                     result.onSuccess { onDone("已保存 ${model.id}") }
                         .onFailure { onDone(it.message ?: "保存失败") }
@@ -754,6 +809,8 @@ private fun AddModelFlowDialog(
                             TouchTextButton(onClick = { onOpenKey(provider.id) }, enabled = !working) { Text("设置 Key") }
                         }
                     }
+                    Text("新添加的模型会明确写入 modalities=[text, tool_use]（不支持图片）；添加后可在「编辑模型」里开启「支持图片」并保存。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     OutlinedTextField(
                         modelQuery, { modelQuery = it },
                         label = { Text("搜索模型或输入自定义模型 ID") }, singleLine = true,
@@ -2404,6 +2461,9 @@ internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onM
                     val activeState = apkState.takeIf { it.version == r.latestVersion.orEmpty().trim() } ?: ApkUpdateState()
                     if (activeState.deltaFallbackReason.isNotBlank()) {
                         StatusLine("增量回退", "${activeState.deltaFallbackReason}，已自动改用完整更新包", false)
+                    }
+                    if (activeState.deltaLowMemoryDevice && activeState.deltaActive) {
+                        StatusLine("设备内存", "低内存设备：增量合成采用流式低内存模式", null)
                     }
                     if (r.downloadUrl.isBlank()) {
                         Text("该 Release 未找到 arm64-v8a APK 资产，请前往 GitHub 发布页手动下载。",

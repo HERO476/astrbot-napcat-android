@@ -82,6 +82,7 @@ data class ApkUpdateState(
     val deltaFallbackReason: String = "",
     val deltaPatchSize: Long = 0L,
     val deltaFullSize: Long = 0L,
+    val deltaLowMemoryDevice: Boolean = false,
 )
 
 private data class DownloadSnapshot(
@@ -139,6 +140,7 @@ object CompanionApkUpdater {
     private const val KEY_DELTA_FALLBACK_REASON = "delta_fallback_reason"
     private const val KEY_DELTA_FALLBACK_DONE = "delta_fallback_done"
     private const val KEY_DELTA_SYNTHESIZED = "delta_synthesized"
+    private const val KEY_DELTA_LOW_MEMORY_DEVICE = "delta_low_memory_device"
     private const val KEY_ACCELERATE = "accelerate_download"
     private const val MIN_FREE_SPACE = 64L * 1024 * 1024
     private const val DELTA_STAGE_DOWNLOAD = "下载补丁"
@@ -162,9 +164,14 @@ object CompanionApkUpdater {
     private val installing = AtomicBoolean(false)
     @Volatile private var appContext: Context? = null
     @Volatile private var progressJob: Job? = null
+    private var progressJobDownloadId: Long = -1L
     @Volatile private var deltaApplyCancelled: Boolean = false
     private var deltaWorkJob: Job? = null
     private val deltaWorkRunning = AtomicBoolean(false)
+    private val deltaServiceStartLock = Any()
+    private var deltaServiceStartedKey: String? = null
+    private val serviceRecoveryLock = Any()
+    private var serviceRecoveryKey: String? = null
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -364,9 +371,45 @@ object CompanionApkUpdater {
         val record = readRecord(app)
         if (record == null || !CompanionVersion.isNewer(record.version, BuildConfig.VERSION_NAME)) {
             progressJob?.cancel()
+            progressJobDownloadId = -1L
         }
-        if (record != null && record.isDeltaPatch && !record.ready) DeltaUpdateService.start(app)
+        // Never unconditionally start the service from resume(); only start once per delta attempt.
+        ensureDeltaServiceStarted(app, record)
         flow(app).resume(allowAutoInstall = false)
+    }
+
+    private fun deltaAttemptKey(record: PendingApkUpdate?): String =
+        record?.let { "${it.version}|${it.attemptId}|${it.downloadId}" }.orEmpty()
+
+    private fun ensureDeltaServiceStarted(app: Context, record: PendingApkUpdate?) {
+        if (record == null || record.ready || !(record.isDeltaPatch || record.deltaSynthesized)) return
+        val key = deltaAttemptKey(record)
+        synchronized(deltaServiceStartLock) {
+            if (deltaServiceStartedKey == key) return
+            deltaServiceStartedKey = key
+        }
+        DeltaUpdateService.start(app)
+    }
+
+    /**
+     * Called only by DeltaUpdateService on a START_STICKY null-intent restart. Deduplicated by
+     * persisted attempt key so repeated restarts of the same attempt resume only once.
+     */
+    fun resumeForServiceRestart(context: Context) {
+        val app = context.applicationContext
+        val record = readRecord(app) ?: return
+        if (!CompanionVersion.isNewer(record.version, BuildConfig.VERSION_NAME)) return
+        val key = deltaAttemptKey(record)
+        synchronized(serviceRecoveryLock) {
+            if (serviceRecoveryKey == key) return
+            serviceRecoveryKey = key
+        }
+        synchronized(lock) { if (appContext == null) appContext = app }
+        startForegroundObserver(app)
+        scope.launch(Dispatchers.IO) {
+            registerReceiver(app)
+            resumeInternal(app)
+        }
     }
 
     private fun requestUpdateInternal(
@@ -408,6 +451,7 @@ object CompanionApkUpdater {
         } else null
         val baseApkSize = installedApkFile(app)?.takeIf { it.isFile }?.length() ?: 0L
         val availableBytes = runCatching { downloadDir(app).usableSpace }.getOrDefault(0L)
+        val lowMemoryDevice = isLowMemoryDevice(app)
         val decision = DeltaUpdatePolicy.decide(
             descriptor = descriptor,
             currentVersion = BuildConfig.VERSION_NAME,
@@ -417,9 +461,9 @@ object CompanionApkUpdater {
             targetApkSize = result.downloadSize.coerceAtLeast(0L),
             availableBytes = availableBytes,
             maxHeapBytes = Runtime.getRuntime().maxMemory(),
+            isLowMemoryDevice = lowMemoryDevice,
         )
         val record = if (decision.useDelta && descriptor != null) {
-            DeltaUpdateService.start(app)
             PendingApkUpdate(
                 version = version,
                 url = descriptor.patchUrl,
@@ -434,6 +478,7 @@ object CompanionApkUpdater {
                 fullSize = result.downloadSize.coerceAtLeast(0L),
                 deltaBaseVersion = descriptor.baseVersion,
                 deltaTargetSha256 = descriptor.targetApkSha256,
+                deltaLowMemoryDevice = decision.lowMemoryDevice,
             )
         } else {
             PendingApkUpdate(
@@ -446,8 +491,10 @@ object CompanionApkUpdater {
                 attemptId = attemptId,
                 deltaFallbackReason = decision.fallbackReason,
                 deltaFallbackDone = true,
+                deltaLowMemoryDevice = decision.lowMemoryDevice,
             )
         }
+        ensureDeltaServiceStarted(app, record)
         flow(app).prepare(record)
     }
 
@@ -518,6 +565,8 @@ object CompanionApkUpdater {
         deltaWorkJob = null
         progressJob?.cancel()
         progressJob = null
+        progressJobDownloadId = -1L
+        synchronized(deltaServiceStartLock) { deltaServiceStartedKey = null }
         val record = readRecord(app)
         val id = _state.value.downloadId.takeIf { it > 0L } ?: record?.downloadId ?: -1L
         removeDownloadTask(app, id)
@@ -557,6 +606,7 @@ object CompanionApkUpdater {
                 deltaStageLabel = if (record?.deltaSynthesized == true) DELTA_STAGE_INSTALL else if (record?.isDeltaPatch == true) DELTA_STAGE_DOWNLOAD else "",
                 deltaFallbackReason = record?.deltaFallbackReason ?: current.deltaFallbackReason,
                 deltaFullSize = record?.fullSize ?: current.deltaFullSize,
+                deltaLowMemoryDevice = record?.deltaLowMemoryDevice == true,
             )
             return
         }
@@ -582,6 +632,7 @@ object CompanionApkUpdater {
             deltaStageLabel = if (record?.deltaSynthesized == true) DELTA_STAGE_INSTALL else if (record?.isDeltaPatch == true) DELTA_STAGE_VERIFY else "",
             deltaFallbackReason = record?.deltaFallbackReason ?: current.deltaFallbackReason,
             deltaFullSize = record?.fullSize ?: current.deltaFullSize,
+            deltaLowMemoryDevice = record?.deltaLowMemoryDevice == true,
         )
         if (!verifying.compareAndSet(false, true)) return
         try {
@@ -852,13 +903,16 @@ object CompanionApkUpdater {
             deltaFallbackReason = updated.deltaFallbackReason,
             deltaPatchSize = if (updated.isDeltaPatch) updated.size else 0L,
             deltaFullSize = updated.fullSize,
+            deltaLowMemoryDevice = updated.deltaLowMemoryDevice,
         )
         pollProgress(app, updated)
     }
 
     private fun pollProgress(app: Context, pending: PendingApkUpdate) {
-        progressJob?.cancel()
         val id = pending.downloadId
+        if (progressJob?.isActive == true && progressJobDownloadId == id) return
+        progressJob?.cancel()
+        progressJobDownloadId = id
         val sourceLabel = pending.sourceLabel.ifBlank { UpdateDownloadSourceKind.DIRECT.label }
         progressJob = scope.launch(Dispatchers.IO) {
             val startedNanos = System.nanoTime()
@@ -945,6 +999,7 @@ object CompanionApkUpdater {
                         deltaFallbackReason = pending.deltaFallbackReason,
                         deltaPatchSize = if (pending.isDeltaPatch) pending.size else 0L,
                         deltaFullSize = pending.fullSize,
+                        deltaLowMemoryDevice = pending.deltaLowMemoryDevice,
                     ) else it
                 }
                 if (lastSpeed > 0L && now - lastPersistNanos >= 1_000_000_000L) {
@@ -1018,6 +1073,7 @@ object CompanionApkUpdater {
                     deltaFallbackReason = pending.deltaFallbackReason,
                     deltaPatchSize = if (pending.isDeltaPatch) pending.size else 0L,
                     deltaFullSize = pending.fullSize,
+                    deltaLowMemoryDevice = pending.deltaLowMemoryDevice,
                 )
                 pollProgress(app, pending)
             }
@@ -1150,6 +1206,7 @@ object CompanionApkUpdater {
             deltaStageLabel = if (record.deltaSynthesized) DELTA_STAGE_INSTALL else "",
             deltaFallbackReason = record.deltaFallbackReason,
             deltaFullSize = record.fullSize,
+            deltaLowMemoryDevice = record.deltaLowMemoryDevice,
         )
     }
 
@@ -1171,6 +1228,7 @@ object CompanionApkUpdater {
             deltaStageLabel = if (record.deltaSynthesized) DELTA_STAGE_INSTALL else "",
             deltaFallbackReason = record.deltaFallbackReason,
             deltaFullSize = record.fullSize,
+            deltaLowMemoryDevice = record.deltaLowMemoryDevice,
         )
         Handler(Looper.getMainLooper()).post {
             val opened = runCatching {
@@ -1238,6 +1296,7 @@ object CompanionApkUpdater {
                     deltaStageLabel = DELTA_STAGE_VERIFY,
                     deltaPatchSize = pending.size,
                     deltaFullSize = pending.fullSize,
+                    deltaLowMemoryDevice = pending.deltaLowMemoryDevice,
                 )
                 val patchFile = if (pending.resumeOffset > 0L) {
                     assembleResumedApk(app, pending)
@@ -1269,6 +1328,18 @@ object CompanionApkUpdater {
                     handleDeltaFailure(app, pending, "已安装的基础安装包不可用，正在回退完整更新")
                     return@launch
                 }
+                val patchHeader = runCatching { DeltaPatchCodec.readHeader(patchFile) }.getOrNull()
+                if (patchHeader == null) {
+                    handleDeltaFailure(app, pending, "补丁头损坏或格式非法，正在回退完整更新")
+                    return@launch
+                }
+                if (patchHeader.baseSize != baseApk.length() ||
+                    patchHeader.targetSize != pending.fullSize ||
+                    !patchHeader.targetSha256.equals(pending.deltaTargetSha256, ignoreCase = true)
+                ) {
+                    handleDeltaFailure(app, pending, "补丁头目标大小或 SHA-256 与清单不一致，正在回退完整更新")
+                    return@launch
+                }
                 if (deltaApplyCancelled || !isCurrentPending(app, pending)) return@launch
                 runCatching { if (tempFile.exists()) tempFile.delete() }
                 _state.update { state ->
@@ -1281,6 +1352,7 @@ object CompanionApkUpdater {
                         deltaStageLabel = DELTA_STAGE_APPLY,
                         deltaPatchSize = pending.size,
                         deltaFullSize = pending.fullSize,
+                        deltaLowMemoryDevice = pending.deltaLowMemoryDevice,
                         expectedSha256 = pending.deltaTargetSha256,
                         expectedSha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
                     ) else state
@@ -1306,6 +1378,8 @@ object CompanionApkUpdater {
                         }
                     },
                     isCancelled = { deltaApplyCancelled || !isCurrentPending(app, pending) },
+                    expectedTargetSize = pending.fullSize,
+                    expectedTargetSha256 = pending.deltaTargetSha256,
                 )
                 if (deltaApplyCancelled || !isCurrentPending(app, pending)) return@launch
                 if (!applyResult.targetSha256.equals(pending.deltaTargetSha256, ignoreCase = true)) {
@@ -1333,6 +1407,7 @@ object CompanionApkUpdater {
                         expectedSha256Source = UpdateMultiSourcePolicy.SHA256_SOURCE_RELEASE_ASSET,
                         deltaActive = true,
                         deltaStageLabel = DELTA_STAGE_VERIFY,
+                        deltaLowMemoryDevice = pending.deltaLowMemoryDevice,
                     ) else state
                 }
                 val fullPending = pending.copy(
@@ -1423,6 +1498,21 @@ object CompanionApkUpdater {
         val info = app.packageManager.getPackageInfo(app.packageName, 0)
         info.applicationInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let(::File)
     }.getOrNull()
+
+    private fun isLowMemoryDevice(app: Context): Boolean = runCatching {
+        val manager = app.getSystemService(ActivityManager::class.java)
+        val info = ActivityManager.MemoryInfo()
+        manager?.getMemoryInfo(info)
+        DeltaUpdatePolicy.isLowMemoryDevice(manager?.isLowRamDevice == true, info.totalMem)
+    }.getOrDefault(false)
+
+    /** True when a delta patch download/synthesis record is still resumable for the target version. */
+    fun hasPendingDeltaUpdate(context: Context): Boolean = runCatching {
+        val app = context.applicationContext
+        val record = readRecord(app) ?: return false
+        if (!CompanionVersion.isNewer(record.version, BuildConfig.VERSION_NAME)) return false
+        record.isDeltaPatch || record.deltaSynthesized
+    }.getOrDefault(false)
 
     private fun safePatchFileName(raw: String, version: String): String {
         val base = raw.substringAfterLast('/').substringAfterLast('\\')
@@ -1813,6 +1903,7 @@ object CompanionApkUpdater {
             deltaFallbackReason = p.getString(KEY_DELTA_FALLBACK_REASON, "").orEmpty(),
             deltaFallbackDone = p.getBoolean(KEY_DELTA_FALLBACK_DONE, false),
             deltaSynthesized = p.getBoolean(KEY_DELTA_SYNTHESIZED, false),
+            deltaLowMemoryDevice = p.getBoolean(KEY_DELTA_LOW_MEMORY_DEVICE, false),
         )
     }
 
@@ -1852,6 +1943,7 @@ object CompanionApkUpdater {
             .putString(KEY_DELTA_FALLBACK_REASON, record.deltaFallbackReason)
             .putBoolean(KEY_DELTA_FALLBACK_DONE, record.deltaFallbackDone)
             .putBoolean(KEY_DELTA_SYNTHESIZED, record.deltaSynthesized)
+            .putBoolean(KEY_DELTA_LOW_MEMORY_DEVICE, record.deltaLowMemoryDevice)
             .commit()
         if (!committed) return false
         val saved = readRecord(app) ?: return false
@@ -1905,4 +1997,5 @@ internal fun pendingRecordMatches(expected: PendingApkUpdate, saved: PendingApkU
         saved.deltaTargetSha256 == expected.deltaTargetSha256 &&
         saved.deltaFallbackReason == expected.deltaFallbackReason &&
         saved.deltaFallbackDone == expected.deltaFallbackDone &&
-        saved.deltaSynthesized == expected.deltaSynthesized
+        saved.deltaSynthesized == expected.deltaSynthesized &&
+        saved.deltaLowMemoryDevice == expected.deltaLowMemoryDevice

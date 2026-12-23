@@ -594,6 +594,7 @@ class CompanionProviderRepository(private val context: Context) {
         proxy: String,
         enabled: Boolean,
         newKey: String?,
+        supportsImage: Boolean? = null,
     ): Result<Unit> = mutex.withLock {
         val trimmedModel = model.trim()
         val trimmedBase = apiBase.trim()
@@ -624,6 +625,9 @@ class CompanionProviderRepository(private val context: Context) {
                 if (o.optString("id") == providerId) {
                     o.put("model", trimmedModel)
                     o.put("enable", enabled)
+                    if (supportsImage != null) {
+                        o.put("modalities", updatedModalities(o.optJSONArray("modalities"), supportsImage))
+                    }
                     found = true
                 }
             }
@@ -631,7 +635,7 @@ class CompanionProviderRepository(private val context: Context) {
         }
     }
 
-    suspend fun addModel(sourceId: String, model: String, enable: Boolean): Result<String> = mutex.withLock {
+    suspend fun addModel(sourceId: String, model: String, enable: Boolean, supportsImage: Boolean = false): Result<String> = mutex.withLock {
         val trimmed = model.trim()
         if (trimmed.isEmpty()) return@withLock Result.failure(IllegalArgumentException("模型 ID 不能为空"))
         var createdId = ""
@@ -653,7 +657,8 @@ class CompanionProviderRepository(private val context: Context) {
                     .put("type", source.optString("type", "openai_chat_completion"))
                     .put("provider_type", source.optString("provider_type", "chat_completion"))
                     .put("model", trimmed)
-                    .put("enable", enable),
+                    .put("enable", enable)
+                    .put("modalities", updatedModalities(null, supportsImage)),
             )
         }
         result.map { createdId }

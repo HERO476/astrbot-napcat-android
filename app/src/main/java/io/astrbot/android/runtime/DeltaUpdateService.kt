@@ -20,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground service for incremental APK updates. Keeps patch download / synthesis / verification
@@ -32,6 +33,7 @@ class DeltaUpdateService : Service() {
     private var stateJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var keepInstallNotification = false
+    private var restartResumeHandled = false
 
     override fun onCreate() {
         super.onCreate()
@@ -52,12 +54,37 @@ class DeltaUpdateService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // Only a null intent from START_STICKY is system restart. Normal start() carries
+        // ACTION_START, so it must never call resume() (otherwise start<->resume loops).
+        val intentMissing = intent == null
+        val restartRecovery = DeltaUpdateServiceRecovery.isStickyRestart(intentMissing)
+        if (DeltaUpdateServiceRecovery.shouldResume(intentMissing, restartResumeHandled)) {
+            restartResumeHandled = true
+            CompanionApkUpdater.resumeForServiceRestart(applicationContext)
+        }
         val current = CompanionApkUpdater.state.value
-        startForeground(NOTIFICATION_ID, buildNotification(current))
+        val initial = if (restartRecovery && current.phase == ApkUpdatePhase.IDLE) {
+            current.copy(message = "正在恢复增量更新任务…", deltaStageLabel = current.deltaStageLabel.ifBlank { "准备增量更新" })
+        } else current
+        startForeground(NOTIFICATION_ID, buildNotification(initial))
         acquireWakeLock()
         if (stateJob == null) {
             stateJob = scope.launch {
                 CompanionApkUpdater.state.collectLatest { state ->
+                    if (state.phase == ApkUpdatePhase.IDLE) {
+                        val pendingDelta = withContext(Dispatchers.IO) {
+                            CompanionApkUpdater.hasPendingDeltaUpdate(applicationContext)
+                        }
+                        if (pendingDelta) {
+                            updateNotification(
+                                state.copy(
+                                    message = "正在恢复增量更新任务…",
+                                    deltaStageLabel = state.deltaStageLabel.ifBlank { "准备增量更新" },
+                                ),
+                            )
+                            return@collectLatest
+                        }
+                    }
                     updateNotification(state)
                     when {
                         state.phase == ApkUpdatePhase.READY -> {
@@ -181,6 +208,7 @@ class DeltaUpdateService : Service() {
     }
 
     companion object {
+        const val ACTION_START = "io.astrbot.android.action.DELTA_START"
         const val ACTION_CANCEL = "io.astrbot.android.action.DELTA_CANCEL"
         const val ACTION_INSTALL = "io.astrbot.android.action.DELTA_INSTALL"
         private const val CHANNEL = "companion-delta-update"
@@ -194,7 +222,7 @@ class DeltaUpdateService : Service() {
             runCatching {
                 ContextCompat.startForegroundService(
                     context.applicationContext,
-                    Intent(context.applicationContext, DeltaUpdateService::class.java),
+                    Intent(context.applicationContext, DeltaUpdateService::class.java).setAction(ACTION_START),
                 )
             }
         }

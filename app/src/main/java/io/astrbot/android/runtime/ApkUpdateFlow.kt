@@ -47,6 +47,7 @@ internal data class PendingApkUpdate(
     val deltaFallbackReason: String = "",
     val deltaFallbackDone: Boolean = false,
     val deltaSynthesized: Boolean = false,
+    val deltaLowMemoryDevice: Boolean = false,
 )
 
 internal val PendingApkUpdate.isDeltaPatch: Boolean
@@ -151,6 +152,7 @@ internal class ApkUpdateFlow(
                 deltaFallbackReason = record.deltaFallbackReason,
                 deltaPatchSize = if (record.isDeltaPatch) record.size else 0L,
                 deltaFullSize = record.fullSize,
+                deltaLowMemoryDevice = record.deltaLowMemoryDevice,
             ),
         )
     }
@@ -180,6 +182,7 @@ internal class ApkUpdateFlow(
                 deltaFallbackReason = record.deltaFallbackReason,
                 deltaPatchSize = if (record.isDeltaPatch) record.size else 0L,
                 deltaFullSize = record.fullSize,
+                deltaLowMemoryDevice = record.deltaLowMemoryDevice,
             ),
         )
     }
@@ -385,6 +388,7 @@ internal class ApkUpdateFlow(
                         deltaFallbackReason = record?.deltaFallbackReason ?: current.deltaFallbackReason,
                         deltaPatchSize = if (record?.isDeltaPatch == true) record.size else 0L,
                         deltaFullSize = record?.fullSize ?: 0L,
+                        deltaLowMemoryDevice = record?.deltaLowMemoryDevice == true,
                     ),
                 )
             }
@@ -421,7 +425,10 @@ internal class ApkUpdateFlow(
         val record = readRecord()
         val current = currentState()
         if (record == null) {
-            if (current.phase in setOf(ApkUpdatePhase.PREPARING, ApkUpdatePhase.DOWNLOADING, ApkUpdatePhase.VERIFYING)) {
+            // PREPARING is an in-flight request before the pending record is written; resume must
+            // not reset it to IDLE (a normal service start used to race here).
+            if (DeltaUpdateServiceRecovery.keepsPreparing(current.phase.name)) return
+            if (current.phase in setOf(ApkUpdatePhase.DOWNLOADING, ApkUpdatePhase.VERIFYING)) {
                 publish(ApkUpdateState())
             }
             return
@@ -451,6 +458,7 @@ internal class ApkUpdateFlow(
                         deltaFallbackReason = record.deltaFallbackReason,
                         deltaPatchSize = if (record.deltaSynthesized) record.size else 0L,
                         deltaFullSize = record.fullSize,
+                        deltaLowMemoryDevice = record.deltaLowMemoryDevice,
                     ),
                 )
             } else {

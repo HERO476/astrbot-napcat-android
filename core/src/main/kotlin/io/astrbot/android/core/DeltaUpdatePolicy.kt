@@ -13,6 +13,7 @@ data class DeltaPatchDescriptor(
 data class DeltaUpdateDecision(
     val useDelta: Boolean,
     val fallbackReason: String = "",
+    val lowMemoryDevice: Boolean = false,
 )
 
 /**
@@ -76,39 +77,42 @@ object DeltaUpdatePolicy {
         targetApkSize: Long,
         availableBytes: Long,
         maxHeapBytes: Long,
+        isLowMemoryDevice: Boolean = false,
     ): DeltaUpdateDecision {
-        if (descriptor == null) return DeltaUpdateDecision(false, REASON_PATCH_UNAVAILABLE)
+        fun full(reason: String) = DeltaUpdateDecision(false, reason, isLowMemoryDevice)
+        fun delta() = DeltaUpdateDecision(true, "", isLowMemoryDevice)
+        if (descriptor == null) return full(REASON_PATCH_UNAVAILABLE)
         if (normalizeVersion(descriptor.baseVersion) != normalizeVersion(currentVersion)) {
-            return DeltaUpdateDecision(false, REASON_PATCH_UNAVAILABLE)
+            return full(REASON_PATCH_UNAVAILABLE)
         }
         if (normalizeVersion(targetVersion).isBlank() ||
             !UpdateMultiSourcePolicy.isValidExpectedSha256(descriptor.patchSha256) ||
             !UpdateMultiSourcePolicy.isValidExpectedSha256(descriptor.targetApkSha256) ||
             !UpdateMultiSourcePolicy.isValidExpectedSha256(expectedTargetSha256)
         ) {
-            return DeltaUpdateDecision(false, REASON_PATCH_UNAVAILABLE)
+            return full(REASON_PATCH_UNAVAILABLE)
         }
         if (!descriptor.targetApkSha256.trim().equals(expectedTargetSha256.trim(), ignoreCase = true)) {
-            return DeltaUpdateDecision(false, REASON_PATCH_UNAVAILABLE)
+            return full(REASON_PATCH_UNAVAILABLE)
         }
         if (descriptor.patchUrl.isBlank() || !descriptor.patchUrl.startsWith("https://") ||
             descriptor.patchUrl.length > 4096
         ) {
-            return DeltaUpdateDecision(false, REASON_PATCH_UNAVAILABLE)
+            return full(REASON_PATCH_UNAVAILABLE)
         }
         if (descriptor.patchAssetName.isBlank() || descriptor.patchAssetName.length > 200) {
-            return DeltaUpdateDecision(false, REASON_PATCH_UNAVAILABLE)
+            return full(REASON_PATCH_UNAVAILABLE)
         }
         if (descriptor.patchSize <= 0L || baseApkSize <= 0L || targetApkSize <= 0L) {
-            return DeltaUpdateDecision(false, REASON_PATCH_UNAVAILABLE)
+            return full(REASON_PATCH_UNAVAILABLE)
         }
         if (!hasEnoughSpace(availableBytes, baseApkSize, targetApkSize, descriptor.patchSize)) {
-            return DeltaUpdateDecision(false, REASON_SPACE)
+            return full(REASON_SPACE)
         }
         if (!hasEnoughHeap(maxHeapBytes)) {
-            return DeltaUpdateDecision(false, REASON_MEMORY)
+            return full(REASON_MEMORY)
         }
-        return DeltaUpdateDecision(true, "")
+        return delta()
     }
 
     fun fallbackReasonForMessage(message: String): String = when {

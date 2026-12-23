@@ -43,7 +43,7 @@ JUDGE_SYSTEM_PROMPT = """你是群聊消息的「是否接话」判断器，只�
 必须严格遵守：
 1. 默认沉默，reply=false。只有消息明确在叫机器人、直接向机器人提问/请求帮助，或机器人能自然接上这句话时才 reply=true。
 2. 不要因为消息有趣、热闹或提到相关话题就接话；不要主动发起话题、问候、续聊或评价。
-3. 闲聊、对其他人说话、表情/图片/广告/无意义内容一律 reply=false。
+3. 闲聊、对其他人说话、纯表情/mface/广告/无意义内容一律 reply=false；消息里的 [图片] 表示用户发了图片（可能附带少量文字），若与机器人相关或值得自然回应则 reply=true，真正回复时原图会交给支持视觉的模型查看。
 4. 只允许参考下方给出的“当前群”上下文；不得读取、引用或猜测其他群或任何好友私聊的内容。即使同一用户在群里发言，也不能提及其私聊信息，不能生成“你私下说过/你之前告诉我”之类句子。
 5. 只输出一个 JSON 对象，不要 Markdown、代码块或任何额外解释：
 {"reply": true 或 false, "confidence": 0到1的小数, "reason": "不超过20字的原因"}
@@ -61,6 +61,15 @@ _PLACEHOLDER_RE = re.compile(
     r"\[(?:图片|表情(?::[^\]]*)?|动画表情|商城表情|超级表情|CQ:[^\]]*|At:[^\]]*|"
     r"引用消息(?::[^\]]*)?|回复消息(?::[^\]]*)?|转发消息|合并转发|视频|语音|文件|红包|卡片|位置|分享|音乐|小程序)\]"
 )
+_STRICT_IMAGE_TOKEN_RE = re.compile(r"^(?:\[图片\]|\[CQ:image(?:,[^\]]*)?\])$", re.IGNORECASE)
+_MFACE_PLACEHOLDER_RE = re.compile(
+    r"\[(?:表情(?::[^\]]*)?|动画表情|商城表情|超级表情|mface(?::[^\]]*)?)\]",
+    re.IGNORECASE,
+)
+_VISUAL_IMAGE_TYPES = frozenset({"image", "picture", "img"})
+_VISUAL_MFACE_TYPES = frozenset({
+    "mface", "marketface", "market_face", "face", "emoji", "bface", "superface", "sticker",
+})
 
 
 def _meaningful_text(raw) -> str:
@@ -118,16 +127,72 @@ def _event_messages(event):
     return []
 
 
-def _extract_human_text(event) -> str:
+def _component_visual_kind(component):
+    """Returns "image" for normal pictures, "mface" for market faces/emoji, else None."""
+    try:
+        if isinstance(component, dict):
+            ctype = str(component.get("type", "")).strip().lower()
+            if ctype in _VISUAL_IMAGE_TYPES:
+                return "image"
+            if ctype in _VISUAL_MFACE_TYPES:
+                return "mface"
+            return None
+        ctype = getattr(component, "type", None)
+        name = getattr(ctype, "name", None) or getattr(ctype, "value", None) or str(ctype or "")
+        lower = str(name).strip().lower()
+        cls = type(component).__name__.lower()
+        if lower in _VISUAL_IMAGE_TYPES or cls in ("image", "imagecomponent"):
+            return "image"
+        if (
+            lower in _VISUAL_MFACE_TYPES
+            or any(token in lower for token in ("mface", "marketface", "face", "emoji"))
+            or cls in ("face", "mface", "marketface")
+        ):
+            return "mface"
+        return None
+    except Exception:
+        return None
+
+
+def _event_content(event):
+    """Returns (has_image, plain_text); pure mface/emoji never counts as human content.
+
+    Real Image components are authoritative. Raw [图片]/[CQ:image,...] fallback only matches the
+    entire message text (strict fullmatch), so docs/logs/code blocks mentioning placeholders are
+    treated as normal text, not images.
+    """
     messages = _event_messages(event)
     if messages:
+        has_image = False
         parts = []
         for component in messages:
+            kind = _component_visual_kind(component)
+            if kind == "image":
+                has_image = True
+                continue
+            if kind == "mface":
+                continue
             piece = _component_text(component)
             if piece:
                 parts.append(piece)
-        return _meaningful_text(" ".join(parts))
-    return _meaningful_text(getattr(event, "message_str", "") or "")
+        raw_text = " ".join(parts)
+        if has_image:
+            return True, _meaningful_text(raw_text)
+        combined = raw_text.strip()
+        if combined and _STRICT_IMAGE_TOKEN_RE.fullmatch(combined):
+            return True, ""
+        return False, _meaningful_text(raw_text)
+    raw = str(getattr(event, "message_str", "") or "").strip()
+    if raw and _STRICT_IMAGE_TOKEN_RE.fullmatch(raw):
+        return True, ""
+    return False, _meaningful_text(raw)
+
+
+def _extract_human_text(event) -> str:
+    has_image, text = _event_content(event)
+    if has_image:
+        return ("[图片] " + text).strip() if text else "[图片]"
+    return text
 
 
 def _event_sender_id(event) -> str:
@@ -473,7 +538,9 @@ class GroupParticipation(Star):
                 }
             )
             # Let AstrBot's normal LLM stage build the formal reply with the current persona,
-            # provider, conversation history and session rules.
+            # provider, conversation history and session rules. Judge uses "[图片]" only as a
+            # placeholder; never rewrite event.messages/message_str so the original image segment
+            # reaches the formal model.
             event.set_extra("group_participation_decision", effective)
             event.set_extra("group_participation_reply_plan", plan)
             event.set_extra("group_participation_guard", guard)

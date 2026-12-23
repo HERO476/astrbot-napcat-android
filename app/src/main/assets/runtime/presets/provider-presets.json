@@ -20,7 +20,9 @@
       "key": [],
       "timeout": 120,
       "proxy": "",
-      "custom_headers": {"x-opencode-session": ""}
+      "custom_headers": {
+        "x-opencode-session": ""
+      }
     },
     {
       "id": "opencode-anthropic",
@@ -31,7 +33,9 @@
       "key": [],
       "timeout": 120,
       "proxy": "",
-      "custom_headers": {"x-opencode-session": ""}
+      "custom_headers": {
+        "x-opencode-session": ""
+      }
     },
     {
       "id": "opencode-go",
@@ -42,7 +46,9 @@
       "key": [],
       "timeout": 120,
       "proxy": "",
-      "custom_headers": {"x-opencode-session": ""}
+      "custom_headers": {
+        "x-opencode-session": ""
+      }
     },
     {
       "id": "opencode-go-anthropic",
@@ -53,7 +59,9 @@
       "key": [],
       "timeout": 120,
       "proxy": "",
-      "custom_headers": {"x-opencode-session": ""}
+      "custom_headers": {
+        "x-opencode-session": ""
+      }
     },
     {
       "id": "commandcode",
@@ -85,7 +93,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "deepseek-v4.1-flash",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "opencode-glm-5.3",
@@ -93,7 +105,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "glm-5.3",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "opencode-kimi-k3",
@@ -101,7 +117,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "kimi-k3",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "opencode-minimax-m3",
@@ -109,7 +129,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "minimax-m3",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "opencode-qwen3.8-max",
@@ -117,7 +141,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "qwen3.8-max",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "opencode-gpt-6.2-sol",
@@ -125,7 +153,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "gpt-6.2-sol",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "opencode-claude-sonnet-5-5",
@@ -133,7 +165,11 @@
       "type": "anthropic_chat_completion",
       "provider_type": "chat_completion",
       "model": "claude-sonnet-5-5",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "opencode-claude-haiku-4-5",
@@ -141,7 +177,11 @@
       "type": "anthropic_chat_completion",
       "provider_type": "chat_completion",
       "model": "claude-haiku-4-5",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "commandcode-deepseek-v4.1-flash",
@@ -149,7 +189,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "deepseek/deepseek-v4.1-flash",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "commandcode-glm-5.3",
@@ -157,7 +201,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "zai-org/GLM-5.3",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "commandcode-kimi-k3",
@@ -165,7 +213,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "moonshotai/Kimi-K3",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "commandcode-gpt-6.1-sol",
@@ -173,7 +225,11 @@
       "type": "openai_chat_completion",
       "provider_type": "chat_completion",
       "model": "gpt-6.1-sol",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     },
     {
       "id": "commandcode-claude-sonnet-5-5",
@@ -181,7 +237,11 @@
       "type": "anthropic_chat_completion",
       "provider_type": "chat_completion",
       "model": "claude-sonnet-5-5",
-      "enable": false
+      "enable": false,
+      "modalities": [
+        "text",
+        "tool_use"
+      ]
     }
   ]
 }

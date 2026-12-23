@@ -57,6 +57,9 @@ class PresetRepository(private val context: Context) {
         BundledPlugin("astrbot_plugin_chat_style",
             "runtime/presets/plugins/astrbot_plugin_chat_style",
             listOf("main.py", "metadata.yaml")),
+        BundledPlugin("astrbot_plugin_vision_guard",
+            "runtime/presets/plugins/astrbot_plugin_vision_guard",
+            listOf("main.py", "metadata.yaml")),
     )
 
     /** Reason of the last template verification failure, for logs and the marker file. */

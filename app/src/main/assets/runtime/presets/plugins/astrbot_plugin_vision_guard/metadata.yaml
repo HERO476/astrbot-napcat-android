@@ -1,0 +1,6 @@
+name: astrbot_plugin_vision_guard
+display_name: 看图能力守卫
+author: astrbot_android_manager
+desc: 检测图片消息与当前模型 modalities；支持视觉的模型保留原图交给模型，非视觉模型明确提示“当前模型不支持图片”，不静默忽略。
+version: 1.0.0
+astrbot_version: '>=4.29.1,<4.30'

@@ -182,11 +182,33 @@ object DeltaPatchCodec {
         outputFile: File,
         onProgress: ((Long, Long) -> Unit)? = null,
         isCancelled: (() -> Boolean)? = null,
+        expectedTargetSize: Long = -1L,
+        expectedTargetSha256: String = "",
     ): ApplyResult {
         if (!baseFile.isFile) throw DeltaPatchException("已安装的基础安装包不存在")
         if (!patchFile.isFile) throw DeltaPatchException("增量补丁文件不存在")
+        // Align patch header with manifest target fields BEFORE applying/writing output.
+        val patchHeader = readHeader(patchFile)
+        if (expectedTargetSize > 0L && patchHeader.targetSize != expectedTargetSize) {
+            throw DeltaPatchException("补丁头目标大小与清单不一致")
+        }
+        if (expectedTargetSha256.isNotBlank()) {
+            val expected = expectedTargetSha256.trim().lowercase()
+            if (!Regex("^[0-9a-f]{64}$").matches(expected)) {
+                throw DeltaPatchException("期望目标 SHA-256 格式非法")
+            }
+            if (!patchHeader.targetSha256.equals(expected, ignoreCase = true)) {
+                throw DeltaPatchException("补丁头目标 SHA-256 与清单不一致")
+            }
+        }
         val baseLength = baseFile.length()
+        if (baseLength != patchHeader.baseSize) {
+            throw DeltaPatchException("基础安装包大小与补丁不一致")
+        }
         val baseShaActual = sha256Hex(baseFile)
+        if (!baseShaActual.equals(patchHeader.baseSha256, ignoreCase = true)) {
+            throw DeltaPatchException("基础安装包 SHA-256 与补丁不一致")
+        }
         var success = false
         try {
             BufferedInputStream(FileInputStream(patchFile), IO_BUFFER_BYTES).use { raw ->
@@ -370,17 +392,18 @@ object DeltaPatchCodec {
         output.write(v.toInt())
     }
 
-    private fun readVarLong(input: InputStream): Long {
+    internal fun readVarLong(input: InputStream): Long {
         var result = 0L
         var shift = 0
-        for (index in 0 until 10) {
+        for (index in 0 until 9) {
             val b = input.read()
             if (b < 0) throw DeltaPatchException("增量补丁数据不完整")
             result = result or ((b and 0x7F).toLong() shl shift)
             if ((b and 0x80) == 0) return result
             shift += 7
         }
-        throw DeltaPatchException("增量补丁变长整数非法")
+        // 9 bytes carry 63 bits; any continuation requiring a 10th byte overflows signed Long.
+        throw DeltaPatchException("增量补丁变长整数溢出（拒绝第 10 字节）")
     }
 
     private fun writeInt(output: OutputStream, value: Int) {

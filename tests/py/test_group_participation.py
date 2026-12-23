@@ -306,23 +306,25 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         asyncio.run(plugin.smart_group_gate(event))
         self.assertTrue(event.stopped)
 
-        # Empty / whitespace / pure image / pure emoji message skipped without provider call.
+        # Empty / whitespace / pure emoji / mface message skipped without provider call.
         provider = FakeProvider()
         plugin, _ = self.make_plugin(provider)
-        for text in ("   ", "[图片]", "[表情:12]", "😀😀"):
+        for text in ("   ", "[表情:12]", "😀😀"):
             event = FakeEvent(text=text)
             asyncio.run(plugin.smart_group_gate(event))
             self.assertTrue(event.stopped, text)
         self.assertEqual(len(provider.calls), 0)
 
-        # Pure image component chain is skipped as well.
-        image_event = FakeEvent(
-            text="",
-            messages=[SimpleNamespace(type="Image"), SimpleNamespace(type="Face", id=12)],
-        )
+        # Pure image enters judgment with [图片] placeholder (cold group forces reply);
+        # original message components stay intact for the formal model.
+        image_messages = [SimpleNamespace(type="Image", url="file:///tmp/a.jpg"), SimpleNamespace(type="Face", id=12)]
+        image_event = FakeEvent(text="[图片]", messages=image_messages)
         asyncio.run(plugin.smart_group_gate(image_event))
-        self.assertTrue(image_event.stopped)
-        self.assertEqual(len(provider.calls), 0)
+        self.assertFalse(image_event.stopped)
+        self.assertTrue(image_event.is_at_or_wake_command)
+        self.assertEqual(1, len(provider.calls))
+        self.assertIn("[图片]", provider.calls[0]["prompt"])
+        self.assertEqual(2, len(image_event.get_messages()))
 
         # Provider unavailable: silent even in a cold group.
         plugin, _ = self.make_plugin(None)
@@ -432,21 +434,25 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         self.assertIn("中等思考强度", req.system_prompt)
         self.assertIn("不要敷衍", req.system_prompt)
 
-        # Empty / pure image / pure emoji skipped even in cold group.
-        for text in ("", "   ", "[图片]", "[表情:12]", "😀😀"):
+        # Empty / pure emoji skipped even in cold group; pure image enters cold fallback reply.
+        for text in ("", "   ", "[表情:12]", "😀😀"):
             skipped = FakeEvent(text=text)
             asyncio.run(plugin.smart_group_gate(skipped))
             self.assertTrue(skipped.stopped, text)
             self.assertFalse(skipped.is_at_or_wake_command, text)
         self.assertEqual(1, len(provider.calls))
+        cold_image = FakeEvent(text="[图片]")
+        asyncio.run(plugin.smart_group_gate(cold_image))
+        self.assertFalse(cold_image.stopped)
+        self.assertTrue(cold_image.is_at_or_wake_command)
+        self.assertEqual(2, len(provider.calls))
 
-        # Human text activity counting excludes bot, system, pure image and pure emoji.
+        # Human text activity counting excludes bot, system and pure emoji; images count as activity.
         self.mod.STATE_PATH = self.root / "state_activity.json"
         activity_plugin, _ = self.make_plugin(FakeProvider())
         non_human = [
             FakeEvent(text="机器人自己", sender_id="10000"),
             FakeEvent(text="系统消息", is_system=True),
-            FakeEvent(text="[图片]"),
             FakeEvent(text="[表情:12]"),
             FakeEvent(text="😀😀"),
             FakeEvent(text=""),
@@ -469,6 +475,14 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         self.seed_activity(stale_plugin, 5, age_seconds=901)
         self.assertEqual(0, stale_plugin._recent_human_text_count(GROUP_UMO))
         self.assertTrue(stale_plugin._is_cold_group(GROUP_UMO))
+        self.mod.STATE_PATH = self.root / "state_activity_image.json"
+        image_plugin, _ = self.make_plugin(FakeProvider())
+        image_activity = FakeEvent(text="[图片]")
+        asyncio.run(image_plugin._record_human_message(image_activity))
+        self.assertEqual(1, image_plugin._recent_human_text_count(GROUP_UMO))
+        mface_activity = FakeEvent(text="", messages=[SimpleNamespace(type="Mface", id=7)])
+        asyncio.run(image_plugin._record_human_message(mface_activity))
+        self.assertEqual(1, image_plugin._recent_human_text_count(GROUP_UMO))
 
     def test_non_cold_group_judge_false_stays_silent(self):
         provider = FakeProvider(text='{"reply": false, "confidence": 0.95, "reason": "闲聊"}')
@@ -823,6 +837,104 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         asyncio.run(warm_plugin.apply_group_thinking_policy(warm, warm_req))
         self.assertIn("中等思考强度", warm_req.system_prompt)
         self.assertNotIn("群聊冷清接话", warm_req.system_prompt)
+
+    def test_placeholder_examples_not_images_and_dict_plain_cq_detected(self):
+        examples = [
+            FakeEvent(text="文档里把[图片]当作占位符，请解释"),
+            FakeEvent(text="这段[CQ:image,file=abc.jpg]是日志示例"),
+            FakeEvent(text="```\n[图片]\n```"),
+            FakeEvent(text="", messages=[SimpleNamespace(type="Plain", text="请解释[图片]这个标记")]),
+            FakeEvent(text="", messages=[{"type": "plain", "data": {"text": "请解释[图片]这个标记"}}]),
+            FakeEvent(text="", messages=[{"type": "plain", "data": {"text": "日志里出现 [CQ:image,file=abc.jpg] 示例"}}]),
+        ]
+        for event in examples:
+            has_image, _ = self.mod._event_content(event)
+            self.assertFalse(has_image, getattr(event, "message_str", "") or event.get_messages())
+            text = self.mod._extract_human_text(event)
+            self.assertFalse(text.startswith("[图片]"), text)
+
+        real_text = self.mod._extract_human_text(FakeEvent(text="文档里把[图片]当作占位符，请解释"))
+        self.assertIn("当作占位符", real_text)
+
+        for event in (
+            FakeEvent(text="[CQ:image,file=abc.jpg]"),
+            FakeEvent(text="", messages=[{"type": "plain", "data": {"text": "[CQ:image,file=abc.jpg]"}}]),
+            FakeEvent(text="", messages=[{"type": "image", "data": {"url": "file:///tmp/a.jpg"}}]),
+        ):
+            self.assertEqual("[图片]", self.mod._extract_human_text(event))
+
+    def test_image_only_and_image_text_enter_judge_and_keep_original_messages(self):
+        provider = FakeProvider(text='{"reply": true, "confidence": 0.95, "reason": "图片相关"}')
+        plugin, _ = self.make_plugin(provider)
+        self.seed_activity(plugin, 6)
+        image = SimpleNamespace(type="Image", url="file:///tmp/photo.jpg")
+        event = FakeEvent(text="", messages=[image])
+        asyncio.run(plugin.smart_group_gate(event))
+        self.assertFalse(event.stopped)
+        self.assertTrue(event.is_at_or_wake_command)
+        self.assertTrue(event.is_wake)
+        self.assertEqual(1, len(provider.calls))
+        self.assertIn("[图片]", provider.calls[0]["prompt"])
+        self.assertEqual([image], event.get_messages())
+
+        text_comp = SimpleNamespace(type="Plain", text="帮我看看这张图")
+        image2 = SimpleNamespace(type="Image", url="file:///tmp/photo2.jpg")
+        event2 = FakeEvent(text="帮我看看这张图", messages=[image2, text_comp])
+        asyncio.run(plugin.smart_group_gate(event2))
+        self.assertFalse(event2.stopped)
+        self.assertTrue(event2.is_at_or_wake_command)
+        self.assertEqual(2, len(provider.calls))
+        self.assertIn("[图片]", provider.calls[1]["prompt"])
+        self.assertIn("帮我看看这张图", provider.calls[1]["prompt"])
+        self.assertEqual([image2, text_comp], event2.get_messages())
+
+        # Pure mface/face stays silent and never calls the judge.
+        calls_before = len(provider.calls)
+        mface_event = FakeEvent(text="", messages=[SimpleNamespace(type="Mface", id=9)])
+        asyncio.run(plugin.smart_group_gate(mface_event))
+        self.assertTrue(mface_event.stopped)
+        self.assertFalse(mface_event.is_at_or_wake_command)
+        self.assertEqual(calls_before, len(provider.calls))
+
+        # @ bypass: group filter does not intercept or rewrite image events; normal pipeline keeps the image.
+        at_image = SimpleNamespace(type="Image", url="file:///tmp/at.jpg")
+        at_event = FakeEvent(text="[图片]", at_or_wake=True, messages=[at_image])
+        self.assertFalse(self.mod.GroupParticipationFilter().filter(at_event, None))
+        self.assertEqual([at_image], at_event.get_messages())
+
+        # Non-cold image judge decline stays silent; cold image still forces a reply.
+        decline_provider = FakeProvider(text='{"reply": false, "confidence": 0.99, "reason": "无意义"}')
+        self.mod.STATE_PATH = self.root / "state_image_decline.json"
+        decline_plugin, _ = self.make_plugin(decline_provider)
+        self.seed_activity(decline_plugin, 6)
+        declined = FakeEvent(text="[图片]")
+        asyncio.run(decline_plugin.smart_group_gate(declined))
+        self.assertTrue(declined.stopped)
+        self.mod.STATE_PATH = self.root / "state_cold_image.json"
+        cold_plugin, _ = self.make_plugin(decline_provider)
+        cold_image = FakeEvent(text="[图片]")
+        asyncio.run(cold_plugin.smart_group_gate(cold_image))
+        self.assertFalse(cold_image.stopped)
+        self.assertTrue(cold_image.is_at_or_wake_command)
+
+        # Image messages respect cooldown per group and stay isolated across groups.
+        write_settings(self.root, groups={
+            GROUP_UMO: {"mode": "smart", "hourly_limit": 0, "cooldown_seconds": 60},
+            GROUP2_UMO: {"mode": "smart", "hourly_limit": 0, "cooldown_seconds": 60},
+        })
+        self.mod.SETTINGS = self.mod._SettingsStore()
+        self.mod.STATE_PATH = self.root / "state_image_cooldown.json"
+        cooldown_plugin, _ = self.make_plugin(FakeProvider(text='{"reply": true, "confidence": 0.99, "reason": "ok"}'))
+        self.seed_activity(cooldown_plugin, 6)
+        first_image = FakeEvent(text="[图片]")
+        asyncio.run(cooldown_plugin.smart_group_gate(first_image))
+        self.assertFalse(first_image.stopped)
+        second_image = FakeEvent(text="[图片]")
+        asyncio.run(cooldown_plugin.smart_group_gate(second_image))
+        self.assertTrue(second_image.stopped)
+        other_group = FakeEvent(umo=GROUP2_UMO, text="[图片]")
+        asyncio.run(cooldown_plugin.smart_group_gate(other_group))
+        self.assertFalse(other_group.stopped)
 
 
 if __name__ == "__main__":
