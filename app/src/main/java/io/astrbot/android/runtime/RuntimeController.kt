@@ -1023,19 +1023,32 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     }.onFailure { DesktopStore.state.update { state -> state.copy(paused = false, error = AppText.get(R.string.desktop_operation_failed)) } }
                 }
                 if (!startupWatchdog.isTimedOut && (resumeSsh || action == "reconcile") && !backups.hasPendingRestore && !updates.hasPendingUpdate && !images.hasPendingUpdate && !environmentRepairs.hasPendingRepair && napcatRepository.desired()) {
-                    runCatching {
-                        updateState { it.copy(phase = AppText.get(R.string.napcat_starting)) }
-                        if (!DesktopStore.state.value.running) desktop.start()
-                        runCatching { napcatRepository.ensureCompatibilityConfig() }
-                        withTimeoutOrNull(NAPCAT_AUTO_RESUME_TIMEOUT_MS) { napcat.start() }
-                            ?: error(AppText.get(R.string.startup_operation_timeout, NAPCAT_AUTO_RESUME_TIMEOUT_MS / 1000, "napcat-reconcile"))
-                    }.onFailure { failure ->
-                        val message = if (failure is TimeoutCancellationException) {
-                            AppText.get(R.string.startup_operation_timeout, NAPCAT_AUTO_RESUME_TIMEOUT_MS / 1000, "napcat-reconcile")
-                        } else failure.userFacingMessage() ?: AppText.get(R.string.napcat_operation_failed)
-                        event("[startup] napcat auto-resume failed: ${SecretRedactor.redact(message)}")
+                    val accountGuard = AccountProtectionRepository(context)
+                    if (accountGuard.isAutoReconnectPaused()) {
+                        val remaining = accountGuard.remainingCooldownSeconds()
+                        val message = if (remaining == Long.MAX_VALUE) {
+                            AppText.get(R.string.napcat_account_guard_paused_later)
+                        } else {
+                            AppText.get(R.string.napcat_account_guard_paused, remaining)
+                        }
+                        event("[account-guard] napcat auto-resume paused: ${SecretRedactor.redact(message)}")
                         NapCatStore.state.update { state -> state.copy(starting = false, startStep = null,
                             startStartedAtMillis = 0L, error = message) }
+                    } else {
+                        runCatching {
+                            updateState { it.copy(phase = AppText.get(R.string.napcat_starting)) }
+                            if (!DesktopStore.state.value.running) desktop.start()
+                            runCatching { napcatRepository.ensureCompatibilityConfig() }
+                            withTimeoutOrNull(NAPCAT_AUTO_RESUME_TIMEOUT_MS) { napcat.start() }
+                                ?: error(AppText.get(R.string.startup_operation_timeout, NAPCAT_AUTO_RESUME_TIMEOUT_MS / 1000, "napcat-reconcile"))
+                        }.onFailure { failure ->
+                            val message = if (failure is TimeoutCancellationException) {
+                                AppText.get(R.string.startup_operation_timeout, NAPCAT_AUTO_RESUME_TIMEOUT_MS / 1000, "napcat-reconcile")
+                            } else failure.userFacingMessage() ?: AppText.get(R.string.napcat_operation_failed)
+                            event("[startup] napcat auto-resume failed: ${SecretRedactor.redact(message)}")
+                            NapCatStore.state.update { state -> state.copy(starting = false, startStep = null,
+                                startStartedAtMillis = 0L, error = message) }
+                        }
                     }
                 }
                 if (action.startsWith("desktop-")) { desktop.refresh(); DesktopStore.state.update { it.copy(busy = false) } }

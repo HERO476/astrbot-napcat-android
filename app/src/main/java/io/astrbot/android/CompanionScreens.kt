@@ -1913,6 +1913,7 @@ internal fun SettingsScreen(
                 when (active) {
                     "通用" -> GeneralSettings(context)
                     "运行" -> RuntimeSettings(context, manager, onMessage)
+                    "账号保护" -> AccountProtectionSettings(context, onMessage)
                     "AI安全" -> AiSecuritySettings(context, onMessage)
                     "数据" -> DataSettings(context, manager, onMessage)
                     "关于/许可证" -> AboutSettings(context)
@@ -1926,6 +1927,7 @@ internal fun SettingsScreen(
         when (section) {
             "通用" -> GeneralSettings(context)
             "运行" -> RuntimeSettings(context, manager, onMessage)
+            "账号保护" -> AccountProtectionSettings(context, onMessage)
             "AI安全" -> AiSecuritySettings(context, onMessage)
             "数据" -> DataSettings(context, manager, onMessage)
             "关于/许可证" -> AboutSettings(context)
@@ -1969,6 +1971,7 @@ private fun SettingsMenuList(
         SettingsMenuRow("群聊设置", R.drawable.ic_tasks, "群会话：搜索、备注、智能参与、每小时上限、冷却、人格、模型与独立记忆", active) {
             onNavigate(CompanionScreen.CHAT_SETTINGS_GROUP)
         }
+        SettingsMenuRow("账号保护", R.drawable.ic_ai, "默认保守 · 限频、群聊/私聊、内容过滤、夜间与异常保护", active) { onSection("账号保护") }
         SettingsMenuRow("AI安全", R.drawable.ic_ai, "AI 思考强度（默认高）与默认拒绝安全策略", active) { onSection("AI安全") }
         SettingsMenuRow("权限", R.drawable.ic_notification,
             "通知${if (notificationOk) "已授权" else "未授权"} · 电池优化${if (batteryOk) "已忽略" else "未忽略"}", active) {

@@ -131,4 +131,6 @@
     <string name="napcat_process_exited_step">NapCat / QQ 在「%1$s」阶段退出（退出码 %2$d）%3$s。请查看最近日志或导出诊断日志。</string>
     <string name="startup_operation_timeout">启动超时（%1$d 秒）：操作 %2$s 未完成，已终止。请查看/导出诊断日志后重试。</string>
     <string name="startup_operation_timeout_step">启动超时（%1$d 秒）：操作 %2$s 卡在「%3$s」，已终止。请查看/导出诊断日志后重试。</string>
+    <string name="napcat_account_guard_paused">账号异常保护：已暂停自动重连，请 %1$d 秒后重试或重新扫码登录</string>
+    <string name="napcat_account_guard_paused_later">账号异常保护：已暂停自动重连，请重新扫码登录或稍后重试</string>
 </resources>

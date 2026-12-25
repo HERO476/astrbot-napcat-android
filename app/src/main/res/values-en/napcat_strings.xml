@@ -131,4 +131,6 @@
     <string name="napcat_process_exited_step">NapCat / QQ exited at step %1$s (exit code %2$d)%3$s. Check recent logs or export diagnostics.</string>
     <string name="startup_operation_timeout">Startup timed out after %1$d s: operation %2$s did not finish and was stopped. Check or export diagnostics and retry.</string>
     <string name="startup_operation_timeout_step">Startup timed out after %1$d s: operation %2$s stalled at step "%3$s" and was stopped. Check or export diagnostics and retry.</string>
+    <string name="napcat_account_guard_paused">Account protection: auto-reconnect paused, retry or scan QR in %1$d seconds</string>
+    <string name="napcat_account_guard_paused_later">Account protection: auto-reconnect paused, scan QR or retry later</string>
 </resources>

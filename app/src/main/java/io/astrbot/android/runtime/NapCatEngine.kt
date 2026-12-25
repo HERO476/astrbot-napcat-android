@@ -108,6 +108,8 @@ internal interface NapCatEnvironment {
     }
     fun clearQrCode() = Unit
     fun rememberAccount(account: String) = Unit
+    fun reportAccountAbnormal(reason: String) = Unit
+    fun reportAccountOk() = Unit
     fun napCatHeadlessReady(): Boolean = false
     fun launchCommandDescription(): String = ""
     fun prepareAssets()
@@ -167,6 +169,18 @@ private class DefaultNapCatEnvironment(private val context: Context) : NapCatEnv
     override fun clearQrCode() { runCatching { repository.clearQrCode() } }
 
     override fun rememberAccount(account: String) { repository.rememberAccount(account) }
+
+    override fun reportAccountAbnormal(reason: String) {
+        runCatching {
+            val guard = AccountProtectionRepository(context)
+            val cooldown = guard.loadConfig().limits.abnormalCooldownSeconds
+            guard.reportAbnormal(reason, cooldown)
+        }
+    }
+
+    override fun reportAccountOk() {
+        runCatching { AccountProtectionRepository(context).reportOk() }
+    }
 
     override fun napCatHeadlessReady(): Boolean =
         portListening(NapCatRepository.WEBUI_PORT) || portListening(NapCatRepository.ONEBOT_PORT)
@@ -435,6 +449,8 @@ class NapCatEngine internal constructor(
         auditLine?.let { audit ->
             val redactedAudit = SecretRedactor.redact(audit)
             env.log(redactedAudit)
+            runCatching { env.reportAccountAbnormal("LOGGED_OUT") }
+            env.log("[account-guard] 检测到 LOGGED_OUT：已暂停发送与自动重连，冷却后再试")
             NapCatStore.state.update { state ->
                 state.copy(recentLog = (state.recentLog + redactedAudit).takeLast(RECENT_LOG_LINES))
             }
@@ -606,6 +622,7 @@ class NapCatEngine internal constructor(
 
     private suspend fun monitorLoop(owned: Owned, startedAtWall: Long) {
         var tick = 0
+        var guardReported = ""
         while (currentCoroutineContext().isActive) {
             val alive = synchronized(control) { process === owned && owned.process.isAlive }
             if (!alive) break
@@ -646,6 +663,16 @@ class NapCatEngine internal constructor(
                                 "(previous=${previousUin ?: "none"}, state=${probe.loginState}, " +
                                 "source=${probe.loginSource ?: "none"})")
                         }
+                        if (!currentUin.isNullOrBlank()) {
+                            if (guardReported != "ok") {
+                                runCatching { env.reportAccountOk() }
+                                guardReported = "ok"
+                            }
+                        } else if (probe.loginState == LoginProbeState.LOGGED_OUT && guardReported != "abnormal") {
+                            runCatching { env.reportAccountAbnormal("LOGGED_OUT") }
+                            guardReported = "abnormal"
+                            logLine("[account-guard] 检测到 LOGGED_OUT：已暂停发送与自动重连，冷却后再试")
+                        }
                     }
                 }
             }
@@ -663,6 +690,11 @@ class NapCatEngine internal constructor(
         if (!cleanup) return
         val code = runCatching { owned.process.exitValue() }.getOrDefault(-1)
         logLine("[QQ] launcher exited: $code")
+        val hadLogin = !NapCatStore.state.value.onlineUin.isNullOrBlank()
+        if (code != 0 || hadLogin) {
+            runCatching { env.reportAccountAbnormal("PROCESS_EXITED") }
+            logLine("[account-guard] QQ 进程异常退出（code=$code）：已暂停发送与自动重连，冷却后再试")
+        }
         runCatching { previousOutput?.cancelAndJoin() }
         runCatching { env.clearQrCode() }
         recoverBounded(owned.session, all = false, budgetMs = RECOVER_BUDGET_MS)

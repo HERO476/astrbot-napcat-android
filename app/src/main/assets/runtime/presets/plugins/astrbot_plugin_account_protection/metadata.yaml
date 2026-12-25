@@ -1,0 +1,6 @@
+name: astrbot_plugin_account_protection
+display_name: 账号保护模式
+author: astrbot_android_manager
+desc: 默认保守：发送随机延迟与全局限频、群聊主动发言限额与连续冷场暂停、私聊仅回近期互动好友、陌生人首条冷却、链接/二维码/手机号/重复/媒体过滤、夜间静默、异常暂停与新号前三天限额减半。
+version: 1.0.0
+astrbot_version: '>=4.29.1,<4.30'
