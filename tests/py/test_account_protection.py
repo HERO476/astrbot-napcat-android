@@ -40,7 +40,7 @@ class FakeResult:
 
 
 class FakeEvent:
-    def __init__(self, umo=FRIEND_UMO, private=True, result=None, proactive=False):
+    def __init__(self, umo=FRIEND_UMO, private=True, result=None, proactive=False, messages=None):
         self.unified_msg_origin = umo
         self._private = private
         self._result = result or FakeResult([Plain("在的")])
@@ -48,9 +48,13 @@ class FakeEvent:
         self.cleared = False
         self.is_at_or_wake_command = not proactive
         self.extras = {}
+        self._messages = list(messages) if messages is not None else []
         if proactive:
             self.extras["group_participation_decision"] = {"reply": True, "cold": True}
             self.extras["group_participation_reply_plan"] = {"thinking_level": "medium"}
+
+    def get_messages(self):
+        return list(self._messages)
 
     def is_private_chat(self):
         return self._private
@@ -383,6 +387,21 @@ class AccountProtectionBehaviorTest(unittest.TestCase):
         event = self.send(FakeEvent(result=FakeResult([Plain("系统消息")], llm=False)))
         self.assertFalse(event.stopped)
         self.assertEqual("系统消息", event.get_result().chain[0].text)
+
+    def test_inbound_video_component_is_never_removed_by_outbound_filter(self):
+        self.seed_friend()
+        video = Video()
+        plain = Plain("看看这个视频")
+        event = self.send(FakeEvent(
+            result=FakeResult([Plain("看过了"), Image()]),
+            messages=[video, plain],
+        ))
+        self.assertFalse(event.stopped)
+        self.assertEqual([video, plain], event.get_messages())
+        self.assertIs(video, event.get_messages()[0])
+        # Outbound media is still filtered from the LLM result only.
+        self.assertEqual(1, len(event.get_result().chain))
+        self.assertEqual("看过了", event.get_result().chain[0].text)
 
 
 if __name__ == "__main__":

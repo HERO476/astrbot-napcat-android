@@ -1,0 +1,7 @@
+name: astrbot_plugin_video_vision
+display_name: 视频理解
+desc: 将入站视频均匀抽取临时 JPEG 帧交给视觉模型，保留原视频消息，不写入会话历史。
+version: v1.0.0
+author: HERO476
+repo: https://github.com/HERO476/astrbot-napcat-android
+astrbot_version: '>=4.29.1,<4.30'

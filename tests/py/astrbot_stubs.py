@@ -87,6 +87,60 @@ def install_stubs():
     sys.modules["astrbot.api.event"] = event_mod
     sys.modules["astrbot.api.event.filter"] = filter_mod
     sys.modules["astrbot.api.star"] = star_mod
+
+    # Minimal astrbot.core.agent.message parts used by bundled plugins to append
+    # provider-facing temporary multimodal content without persisting history.
+    core_mod = types.ModuleType("astrbot.core")
+    agent_mod = types.ModuleType("astrbot.core.agent")
+    message_mod = types.ModuleType("astrbot.core.agent.message")
+
+    class _ContentPart:
+        def __init__(self):
+            self._no_save = False
+
+        def mark_as_temp(self):
+            self._no_save = True
+            return self
+
+        def model_dump_for_context(self):
+            data = self.model_dump()
+            if self._no_save:
+                data["_no_save"] = True
+            return data
+
+    class TextPart(_ContentPart):
+        def __init__(self, text=""):
+            super().__init__()
+            self.text = text
+
+        def model_dump(self):
+            return {"type": "text", "text": self.text}
+
+    class ImageURLPart(_ContentPart):
+        class ImageURL:
+            def __init__(self, url="", id=None):
+                self.url = url
+                self.id = id
+
+            def model_dump(self):
+                return {"url": self.url, "id": self.id}
+
+        def __init__(self, image_url=None):
+            super().__init__()
+            if isinstance(image_url, str):
+                image_url = self.ImageURL(url=image_url)
+            self.image_url = image_url or self.ImageURL()
+
+        def model_dump(self):
+            return {"type": "image_url", "image_url": self.image_url.model_dump()}
+
+    message_mod.TextPart = TextPart
+    message_mod.ImageURLPart = ImageURLPart
+    agent_mod.message = message_mod
+    core_mod.agent = agent_mod
+    sys.modules["astrbot.core"] = core_mod
+    sys.modules["astrbot.core.agent"] = agent_mod
+    sys.modules["astrbot.core.agent.message"] = message_mod
     return astrbot
 
 

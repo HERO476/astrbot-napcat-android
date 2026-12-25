@@ -936,6 +936,47 @@ class GroupParticipationBehaviorTest(unittest.TestCase):
         asyncio.run(cooldown_plugin.smart_group_gate(other_group))
         self.assertFalse(other_group.stopped)
 
+    def test_pure_video_enters_judge_and_reply_without_mutating_components(self):
+        provider = FakeProvider(text='{"reply": true, "confidence": 0.95, "reason": "视频相关"}')
+        plugin, _ = self.make_plugin(provider)
+        self.seed_activity(plugin, 6)
+        video = SimpleNamespace(type="Video", file="file:///tmp/clip.mp4", url="")
+        event = FakeEvent(text="", messages=[video])
+        self.assertEqual("[视频]", self.mod._extract_human_text(event))
+        self.assertTrue(self.mod.GroupParticipationFilter().filter(event, None))
+        asyncio.run(plugin.smart_group_gate(event))
+        self.assertFalse(event.stopped)
+        self.assertTrue(event.is_at_or_wake_command)
+        self.assertTrue(event.is_wake)
+        self.assertEqual(1, len(provider.calls))
+        self.assertIn("[视频]", provider.calls[0]["prompt"])
+        self.assertIn("[视频]", provider.calls[0]["system_prompt"])
+        self.assertEqual([video], event.get_messages())
+        self.assertEqual("[视频]", self.mod._extract_human_text(FakeEvent(text="[视频]")))
+        self.assertEqual("[视频]", self.mod._extract_human_text(FakeEvent(text="", messages=[{"type": "video", "data": {"file": "a.mp4"}}])))
+
+        # Pure video in a cold group still uses cold fallback and preserves components.
+        cold_provider = FakeProvider(text='{"reply": false, "confidence": 0.99, "reason": "无意义"}')
+        self.mod.STATE_PATH = self.root / "state_video_cold.json"
+        cold_plugin, _ = self.make_plugin(cold_provider)
+        cold_event = FakeEvent(text="[视频]", messages=[video])
+        asyncio.run(cold_plugin.smart_group_gate(cold_event))
+        self.assertFalse(cold_event.stopped)
+        self.assertTrue(cold_event.is_at_or_wake_command)
+        self.assertEqual([video], cold_event.get_messages())
+
+        # Non-cold video judge decline remains silent; @ video bypasses group filter untouched.
+        self.mod.STATE_PATH = self.root / "state_video_decline.json"
+        decline_provider = FakeProvider(text='{"reply": false, "confidence": 0.99, "reason": "无意义"}')
+        decline_plugin, _ = self.make_plugin(decline_provider)
+        self.seed_activity(decline_plugin, 6)
+        declined = FakeEvent(text="", messages=[video])
+        asyncio.run(decline_plugin.smart_group_gate(declined))
+        self.assertTrue(declined.stopped)
+        at_event = FakeEvent(text="[视频]", at_or_wake=True, messages=[video])
+        self.assertFalse(self.mod.GroupParticipationFilter().filter(at_event, None))
+        self.assertEqual([video], at_event.get_messages())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

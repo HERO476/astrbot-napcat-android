@@ -43,7 +43,7 @@ JUDGE_SYSTEM_PROMPT = """你是群聊消息的「是否接话」判断器，只�
 必须严格遵守：
 1. 默认沉默，reply=false。只有消息明确在叫机器人、直接向机器人提问/请求帮助，或机器人能自然接上这句话时才 reply=true。
 2. 不要因为消息有趣、热闹或提到相关话题就接话；不要主动发起话题、问候、续聊或评价。
-3. 闲聊、对其他人说话、纯表情/mface/广告/无意义内容一律 reply=false；消息里的 [图片] 表示用户发了图片（可能附带少量文字），若与机器人相关或值得自然回应则 reply=true，真正回复时原图会交给支持视觉的模型查看。
+3. 闲聊、对其他人说话、纯表情/mface/广告/无意义内容一律 reply=false；消息里的 [图片]/[视频] 表示用户发了图片/视频（可能附带少量文字），若与机器人相关或值得自然回应则 reply=true，真正回复时原图或视频帧会交给支持视觉的模型查看。
 4. 只允许参考下方给出的“当前群”上下文；不得读取、引用或猜测其他群或任何好友私聊的内容。即使同一用户在群里发言，也不能提及其私聊信息，不能生成“你私下说过/你之前告诉我”之类句子。
 5. 只输出一个 JSON 对象，不要 Markdown、代码块或任何额外解释：
 {"reply": true 或 false, "confidence": 0到1的小数, "reason": "不超过20字的原因"}
@@ -62,11 +62,13 @@ _PLACEHOLDER_RE = re.compile(
     r"引用消息(?::[^\]]*)?|回复消息(?::[^\]]*)?|转发消息|合并转发|视频|语音|文件|红包|卡片|位置|分享|音乐|小程序)\]"
 )
 _STRICT_IMAGE_TOKEN_RE = re.compile(r"^(?:\[图片\]|\[CQ:image(?:,[^\]]*)?\])$", re.IGNORECASE)
+_STRICT_VIDEO_TOKEN_RE = re.compile(r"^(?:\[视频\]|\[CQ:video(?:,[^\]]*)?\])$", re.IGNORECASE)
 _MFACE_PLACEHOLDER_RE = re.compile(
     r"\[(?:表情(?::[^\]]*)?|动画表情|商城表情|超级表情|mface(?::[^\]]*)?)\]",
     re.IGNORECASE,
 )
 _VISUAL_IMAGE_TYPES = frozenset({"image", "picture", "img"})
+_VISUAL_VIDEO_TYPES = frozenset({"video", "movie", "shortvideo"})
 _VISUAL_MFACE_TYPES = frozenset({
     "mface", "marketface", "market_face", "face", "emoji", "bface", "superface", "sticker",
 })
@@ -128,12 +130,14 @@ def _event_messages(event):
 
 
 def _component_visual_kind(component):
-    """Returns "image" for normal pictures, "mface" for market faces/emoji, else None."""
+    """Returns "image" for normal pictures, "video" for videos, "mface" for emoji, else None."""
     try:
         if isinstance(component, dict):
             ctype = str(component.get("type", "")).strip().lower()
             if ctype in _VISUAL_IMAGE_TYPES:
                 return "image"
+            if ctype in _VISUAL_VIDEO_TYPES:
+                return "video"
             if ctype in _VISUAL_MFACE_TYPES:
                 return "mface"
             return None
@@ -143,6 +147,8 @@ def _component_visual_kind(component):
         cls = type(component).__name__.lower()
         if lower in _VISUAL_IMAGE_TYPES or cls in ("image", "imagecomponent"):
             return "image"
+        if lower in _VISUAL_VIDEO_TYPES or cls in ("video", "videocomponent"):
+            return "video"
         if (
             lower in _VISUAL_MFACE_TYPES
             or any(token in lower for token in ("mface", "marketface", "face", "emoji"))
@@ -154,21 +160,25 @@ def _component_visual_kind(component):
         return None
 
 
-def _event_content(event):
-    """Returns (has_image, plain_text); pure mface/emoji never counts as human content.
+def _event_media(event):
+    """Returns (has_image, has_video, plain_text); pure mface/emoji never counts as human content.
 
-    Real Image components are authoritative. Raw [图片]/[CQ:image,...] fallback only matches the
+    Real Image/Video components are authoritative. Raw [图片]/[视频] fallback only matches the
     entire message text (strict fullmatch), so docs/logs/code blocks mentioning placeholders are
-    treated as normal text, not images.
+    treated as normal text, not media.
     """
     messages = _event_messages(event)
     if messages:
         has_image = False
+        has_video = False
         parts = []
         for component in messages:
             kind = _component_visual_kind(component)
             if kind == "image":
                 has_image = True
+                continue
+            if kind == "video":
+                has_video = True
                 continue
             if kind == "mface":
                 continue
@@ -176,22 +186,38 @@ def _event_content(event):
             if piece:
                 parts.append(piece)
         raw_text = " ".join(parts)
-        if has_image:
-            return True, _meaningful_text(raw_text)
+        if has_image or has_video:
+            return has_image, has_video, _meaningful_text(raw_text)
         combined = raw_text.strip()
         if combined and _STRICT_IMAGE_TOKEN_RE.fullmatch(combined):
-            return True, ""
-        return False, _meaningful_text(raw_text)
+            return True, False, ""
+        if combined and _STRICT_VIDEO_TOKEN_RE.fullmatch(combined):
+            return False, True, ""
+        return False, False, _meaningful_text(raw_text)
     raw = str(getattr(event, "message_str", "") or "").strip()
     if raw and _STRICT_IMAGE_TOKEN_RE.fullmatch(raw):
-        return True, ""
-    return False, _meaningful_text(raw)
+        return True, False, ""
+    if raw and _STRICT_VIDEO_TOKEN_RE.fullmatch(raw):
+        return False, True, ""
+    return False, False, _meaningful_text(raw)
+
+
+def _event_content(event):
+    """Backward-compatible (has_visual_media, plain_text) wrapper used by existing tests."""
+    has_image, has_video, text = _event_media(event)
+    return (has_image or has_video), text
 
 
 def _extract_human_text(event) -> str:
-    has_image, text = _event_content(event)
+    has_image, has_video, text = _event_media(event)
+    prefixes = []
     if has_image:
-        return ("[图片] " + text).strip() if text else "[图片]"
+        prefixes.append("[图片]")
+    if has_video:
+        prefixes.append("[视频]")
+    if prefixes:
+        prefix = " ".join(prefixes)
+        return (prefix + " " + text).strip() if text else prefix
     return text
 
 
