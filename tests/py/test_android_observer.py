@@ -64,7 +64,6 @@ class ObserverBehaviorTest(unittest.TestCase):
         self.mod.ONEBOT_TARGET = self.root / "onebot-observation.json"
         self.mod.PLATFORM_TARGET = self.root / "platform-observation.json"
         self.mod.OBSERVE_INTERVAL_SECONDS = 0.01
-        self.mod.FULL_SCAN_INTERVAL_SECONDS = 10.0
         ws = object()
         self.bot = SimpleNamespace(
             _wsr_api_clients={"123456": ws},

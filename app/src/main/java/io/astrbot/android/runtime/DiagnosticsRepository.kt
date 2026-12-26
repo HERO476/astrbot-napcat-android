@@ -103,12 +103,26 @@ class DiagnosticsRepository(private val context: Context) {
                 try { runCatching { repository.collectDiagnostics() }.getOrElse { "diagnostics error: ${it.javaClass.simpleName}" } }
                 finally { runCatching { repository.close() } }
             } else null
+            val observerFiles = mutableListOf<Pair<String, String>>()
+            listOf("onebot-observation.json", "platform-observation.json", "video-processing.json").forEach { name ->
+                currentCoroutineContext().ensureActive()
+                val file = File(context.filesDir, "persistent/manager/$name")
+                if (file.isFile && file.length() in 1..(256 * 1024)) {
+                    val redacted = SecretRedactor.redact(file.readText()).take(128 * 1024)
+                    observerFiles += "observer/$name" to redacted
+                }
+            }
+            report.put("observerFiles", JSONArray(observerFiles.map { it.first }))
+            val desktopDiagnostics = runCatching { DesktopRepository(context).diagnosticTail() }
+                .getOrNull()?.let { SecretRedactor.redact(it) }
             val archive = File(cache, "diagnostics.zip")
             ZipOutputStream(BufferedOutputStream(FileOutputStream(archive))).use { zip ->
                 fun text(name: String, value: String) { zip.putNextEntry(ZipEntry(name)); zip.write(value.toByteArray(Charsets.UTF_8)); zip.closeEntry() }
                 text("report.json", report.toString(2))
                 text("README.txt", NOTICE)
                 napcatDiagnostics?.let { text("napcat-diagnostics.txt", it) }
+                desktopDiagnostics?.let { text("desktop-diagnostics.txt", it) }
+                observerFiles.forEach { (name, value) -> text(name, value) }
                 val buffer = ByteArray(128 * 1024)
                 entries.forEach { (name, file) ->
                     zip.putNextEntry(ZipEntry(name))
@@ -234,10 +248,43 @@ class DiagnosticsRepository(private val context: Context) {
             } ?: JSONObject.NULL)
             .put("webViewRenderer", JSONObject().put("included", false).put("reason", safe(memory.webViewRendererReason, 256)))
             .put("error", memory.error?.let { safe(it, 200) } ?: JSONObject.NULL)
+        val observer = OneBotObservation(context).snapshotDiagnostics(NapCatStore.state.value.onlineUin)
+        val platformSnapshot = runCatching {
+            val file = File(context.filesDir, "persistent/manager/platform-observation.json")
+            if (file.isFile && file.length() in 1..(128 * 1024)) JSONObject(file.readText()) else null
+        }.getOrNull()
+        val platformAge = platformSnapshot?.optLong("elapsedMs", -1L)?.takeIf { it > 0L }
+            ?.let { android.os.SystemClock.elapsedRealtime() - it }
+        val videoAge = WatchdogFiles.videoProcessingAgeMs(context)
+        val observerReport = JSONObject()
+            .put("oneBotObservation", observer)
+            .put("platformObservation", JSONObject()
+                .put("available", platformSnapshot != null)
+                .put("ageMs", platformAge ?: JSONObject.NULL)
+                .put("fresh", platformAge != null && platformAge in 0..12_000L)
+                .put("adapterCount", platformSnapshot?.optJSONArray("adapters")?.length() ?: 0)
+                .put("configDigestPresent", platformSnapshot?.optString("configDigest")?.isNotBlank() == true))
+            .put("videoProcessing", JSONObject()
+                .put("active", videoAge != null && videoAge in 0..io.astrbot.android.core.RuntimeWatchdogPolicy.VIDEO_PROCESSING_GRACE_MS)
+                .put("ageMs", videoAge ?: JSONObject.NULL))
+        val napcatState = NapCatStore.state.value
+        val oneBotStatus = JSONObject()
+            .put("state", observer.optString("state", "unknown"))
+            .put("napcatRunning", napcatState.running)
+            .put("napcatStarting", napcatState.starting)
+            .put("desired", napcatState.desired)
+            .put("oneBotListening", napcatState.oneBotListening)
+            .put("astrBotListening", napcatState.astrBotListening)
+            .put("onlineUinPresent", !napcatState.onlineUin.isNullOrBlank())
+            .put("lastError", napcatState.error?.let { safe(it) } ?: JSONObject.NULL)
         return JSONObject().put("schema", 1).put("format", "astrbot-android-diagnostics")
             .put("id", UUID.randomUUID().toString()).put("createdAt", System.currentTimeMillis())
             .put("app", JSONObject().put("package", context.packageName).put("version", BuildConfig.VERSION_NAME)
                 .put("versionCode", BuildConfig.VERSION_CODE).put("debug", BuildConfig.DEBUG).put("bundledRuntime", BuildConfig.BUNDLED_RUNTIME))
+            .put("build", JSONObject().put("type", BuildConfig.BUILD_TYPE).put("flavor", BuildConfig.FLAVOR)
+                .put("versionName", BuildConfig.VERSION_NAME).put("versionCode", BuildConfig.VERSION_CODE)
+                .put("debug", BuildConfig.DEBUG).put("bundledRuntime", BuildConfig.BUNDLED_RUNTIME))
+            .put("observer", observerReport).put("oneBotStatus", oneBotStatus)
             .put("system", system).put("memory", memoryJson)
             .put("versionsStatus", if (versions == null) "unavailable" else "read-from-installed-runtime")
             .put("versions", JSONObject().also { result -> versions?.forEach { (name, value) -> result.put(name, safe(value, 256)) } })

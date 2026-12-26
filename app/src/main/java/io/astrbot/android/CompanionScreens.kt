@@ -2059,6 +2059,7 @@ private fun RuntimeSettings(
             }, astrbot?.process == ProcessState.RUNNING)
             manager.versions.forEach { (name, value) -> StatusLine(name, value, null) }
             manager.versionNotice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            manager.watchdogRecovery?.let { StatusLine("自动恢复", it, true) }
             if (manager.busy) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(manager.phase, style = MaterialTheme.typography.bodySmall)
@@ -2101,6 +2102,13 @@ private fun DataSettings(
             onMessage("已开始导出 AstrBot + QQ 数据备份")
         }
     }
+    val diagnosticsExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri != null) {
+            runCatching { RuntimeService.command(context, "export-diagnostics", sourceUri = uri.toString()) }
+                .onFailure { onMessage(it.message ?: "导出诊断包失败") }
+            onMessage("已开始导出诊断包（含日志/观察快照/OneBot 状态）")
+        }
+    }
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching {
@@ -2120,6 +2128,8 @@ private fun DataSettings(
             StatusLine("便携备份状态", if (manager.portableImport != null) "已校验，待确认应用" else "未选择导入包", null)
             ManagerActionButton("导出备份（AstrBot + QQ）", { exportLauncher.launch("companion-backup.zip") },
                 Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
+            ManagerActionButton("导出诊断包（日志/观察/OneBot）", { diagnosticsExport.launch("astrbot-diagnostics.zip") },
+                Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = !manager.busy)
             ManagerActionButton("选择备份并校验导入", { importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
                 Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = !manager.busy)
             if (manager.portableImport != null) {
@@ -2134,7 +2144,9 @@ private fun DataSettings(
                     }, Modifier.weight(1f), ActionTone.STOP, enabled = !manager.busy)
                 }
             }
-            Text("备份包含 AstrBot data 与 Linux QQ 会话数据；备份不含 API Key（导出时自动脱敏清空），恢复后需重填密钥。换机后 QQ 仍可能需要重新扫码。导入前会校验，失败不会覆盖现有数据。",
+            Text("备份包含 AstrBot data 与 Linux QQ 会话数据；备份不含 API Key（导出时自动脱敏清空），恢复后需重填密钥。换机后 QQ 仍可能需要重新扫码。导入前会校验，失败不会覆盖现有数据。便携备份不含 App/NapCat 日志，排查问题请导出诊断包。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("诊断包包含 manager/astrbot/napcat/desktop 日志、设备/版本/构建信息、observer 快照与 OneBot 状态；token 自动脱敏。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         ManagerSection("清理") {

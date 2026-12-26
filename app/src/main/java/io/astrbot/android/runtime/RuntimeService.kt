@@ -5,13 +5,17 @@ import io.astrbot.android.AppText
 import io.astrbot.android.R
 
 import android.app.*
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.os.IBinder
 import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import io.astrbot.android.MainActivity
 import io.astrbot.android.core.ServiceId
+import io.astrbot.android.core.RuntimeWatchdogPolicy
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -36,6 +40,7 @@ class RuntimeService : Service() {
     }
     private val operations = ConcurrentHashMap<Job, Operation>()
     private var wakeLock: PowerManager.WakeLock? = null
+    private var watchdogReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -52,6 +57,30 @@ class RuntimeService : Service() {
             }
         }
         controller = RuntimeController(this, scope)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> controller.onWatchdogInteractive(intent.action.orEmpty())
+                    Intent.ACTION_SCREEN_OFF -> controller.onWatchdogScreenOff()
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                        val power = getSystemService(PowerManager::class.java)
+                        if (power != null && !power.isDeviceIdleMode) controller.onWatchdogDozeExit()
+                    }
+                }
+            }
+        }
+        val watchdogFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, receiver, watchdogFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            watchdogReceiver = receiver
+        }.onFailure {
+            runCatching { registerReceiver(receiver, watchdogFilter) }.onSuccess { watchdogReceiver = receiver }
+        }
         scope.launch {
             val requests = DashboardUpdates(this@RuntimeService)
             runCatching { requests.interruptPrevious() }
@@ -69,6 +98,19 @@ class RuntimeService : Service() {
             }
         }
         BackgroundRecovery.runtimeCreated()
+        scope.launch {
+            delay(RuntimeWatchdogPolicy.INTERVAL_MS)
+            while (isActive) {
+                runCatching { controller.watchdogTick() }.onFailure { failure ->
+                    runCatching {
+                        RuntimeStore.log(this@RuntimeService, LogCategory.MANAGER).append(
+                            "${java.time.Instant.now()} [watchdog] tick failed: ${failure.javaClass.simpleName}",
+                        )
+                    }
+                }
+                delay(RuntimeWatchdogPolicy.INTERVAL_MS)
+            }
+        }
         scope.launch {
             RuntimeStore.state.combine(NetworkConnectivity.observe(applicationContext)) { state, network -> state to network }
                 .combine(SshStore.state) { (state, network), ssh -> Triple(state, network, ssh) }
@@ -169,6 +211,8 @@ class RuntimeService : Service() {
 
     override fun onDestroy() {
         lifecycleEvent("destroyed")
+        watchdogReceiver?.let { runCatching { unregisterReceiver(it) } }
+        watchdogReceiver = null
         val closingOperations = operations.keys.toList()
         closingOperations.forEach { it.cancel() }
         scope.launch {

@@ -53,6 +53,72 @@ internal class OneBotObservation(private val context: Context) {
         OneBotState.DISCONNECTED
     }.getOrDefault(OneBotState.UNKNOWN)
 
+    /** Current launch nonce; the watchdog requires at least one successful observation per nonce. */
+    fun currentNonce(): String? = nonce
+
+    /** Age of the observer snapshot for this launch; null means missing, wrong launch or unreadable. */
+    fun observationAgeMs(): Long? = runCatching {
+        val launch = nonce ?: return null
+        require(snapshot.isFile && snapshot.length() <= 64 * 1024)
+        val value = JSONObject(snapshot.readText())
+        require(value.optInt("schema") == 1 && value.optString("nonce") == launch)
+        val elapsed = value.optLong("elapsedMs", -1L)
+        require(elapsed > 0L)
+        SystemClock.elapsedRealtime() - elapsed
+    }.getOrNull()
+
+    /** Sanitized snapshot summary for diagnostics; never includes accounts, tokens or raw config. */
+    fun snapshotDiagnostics(account: String?): JSONObject {
+        val report = JSONObject()
+            .put("available", false)
+            .put("path", "persistent/manager/onebot-observation.json")
+        return runCatching {
+            if (!snapshot.isFile || snapshot.length() !in 1..(256 * 1024)) return report
+            val value = JSONObject(snapshot.readText())
+            val launch = value.optString("nonce")
+            val elapsed = value.optLong("elapsedMs", -1L)
+            val age = if (elapsed > 0L) SystemClock.elapsedRealtime() - elapsed else null
+            val adapters = value.optJSONArray("adapters")
+            var supportedCount = 0
+            var universalCount = 0
+            var partialCount = 0
+            var connected = false
+            if (adapters != null) {
+                for (index in 0 until adapters.length()) {
+                    val entry = adapters.optJSONObject(index) ?: continue
+                    if (entry.optBoolean("supported")) supportedCount++
+                    if (entry.optBoolean("partial")) partialCount++
+                    val accounts = entry.optJSONArray("universal")
+                    if (accounts != null) {
+                        universalCount += accounts.length()
+                        if (!account.isNullOrBlank() && launch.isNotBlank()) {
+                            for (item in 0 until accounts.length()) {
+                                if (accounts.optString(item) == hash(launch, account)) connected = true
+                            }
+                        }
+                    }
+                }
+            }
+            val state = when {
+                launch.isBlank() || adapters == null -> "unknown"
+                connected -> "connected"
+                universalCount > 0 || partialCount > 0 -> "unknown"
+                else -> "disconnected"
+            }
+            report.put("available", true)
+                .put("schema", value.optInt("schema"))
+                .put("noncePresent", launch.isNotBlank())
+                .put("nonceMatches", nonce != null && nonce == launch)
+                .put("ageMs", age ?: JSONObject.NULL)
+                .put("fresh", age != null && age in 0..12_000)
+                .put("adapterCount", adapters?.length() ?: 0)
+                .put("supportedCount", supportedCount)
+                .put("universalCount", universalCount)
+                .put("partialCount", partialCount)
+                .put("state", state)
+        }.getOrElse { report }
+    }
+
     private fun installObserver() {
         runCatching {
             val directory = File(context.filesDir, "persistent/astrbot/data/plugins/astrbot_plugin_android_observer")

@@ -46,6 +46,7 @@ data class ManagerState(
     val versionNotice: String? = null,
     val versionsCheckedAtMillis: Long? = null,
     val notice: String? = null,
+    val watchdogRecovery: String? = null,
     val completedOperation: String? = null,
     val preparedUpdate: UpdateInfo? = null,
     val pendingUpdateArchive: PendingUpdateArchive? = null,
@@ -185,6 +186,15 @@ class RuntimeController(private val context: Context, private val scope: Corouti
     private val client = OkHttpClient.Builder().connectTimeout(2, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS).callTimeout(5, TimeUnit.SECONDS).followRedirects(false).build()
     private val oneBotObservation = OneBotObservation(context)
+    @Volatile private var oneBotDisconnectedSince = 0L
+    private var watchdogBudgetLoggedAt = 0L
+    private var watchdogGapLoggedAt = 0L
+    @Volatile private var watchdogInteractive = true
+    @Volatile private var watchdogInteractionGraceUntil = 0L
+    private var watchdogStableSince = 0L
+    private var watchdogObservationNonce: String? = null
+    private var watchdogObservationEverSucceeded = false
+    private var watchdogObservationFirstSuccessAt = 0L
     private val astrbotStartup = AstrBotStartup(context)
     private val versionWatcher = VersionInspectionWatcher(context.filesDir)
     private val logRetention = UpstreamLogRetention(context.filesDir)
@@ -1065,6 +1075,159 @@ class RuntimeController(private val context: Context, private val scope: Corouti
         }
     }
 
+
+    /**
+     * 60s runtime watchdog: restarts AstrBot when its event loop is stale or the process exited,
+     * and restarts NapCat when OneBot has been disconnected for two minutes. At most two automatic
+     * restarts per hour; busy operations, video processing and account-guard cooldowns are never bypassed.
+     */
+    suspend fun watchdogTick() {
+        val now = System.currentTimeMillis()
+        val lastTick = preferences.getLong(WATCHDOG_LAST_TICK_KEY, 0L)
+        preferences.edit().putLong(WATCHDOG_LAST_TICK_KEY, now).apply()
+        val tickGap = if (lastTick > 0L) (now - lastTick).coerceAtLeast(0L) else 0L
+        if (tickGap > RuntimeWatchdogPolicy.TICK_GAP_SKIP_MS) {
+            // The watchdog itself was asleep/frozen (Doze/OEM). Reset every baseline and
+            // never treat this gap as an AstrBot event-loop stall.
+            resetWatchdogBaselines()
+            watchdogInteractionGraceUntil = now + RuntimeWatchdogPolicy.INTERACTION_GRACE_MS
+            oneBotDisconnectedSince = 0L
+            if (now - watchdogGapLoggedAt >= 600_000L) {
+                watchdogGapLoggedAt = now
+                event("[watchdog] skipped: tick gap ${tickGap / 1000}s (sleep/doze/freeze), baseline reset")
+            }
+            return
+        }
+        val state = RuntimeStore.state.value
+        val astrBot = supervisors.getValue(ServiceId.ASTRBOT).state.value
+        val nap = NapCatStore.state.value
+        val currentNonce = oneBotObservation.currentNonce()
+        if (currentNonce != watchdogObservationNonce) {
+            watchdogObservationNonce = currentNonce
+            watchdogObservationEverSucceeded = false
+            watchdogObservationFirstSuccessAt = 0L
+            watchdogStableSince = 0L
+            oneBotDisconnectedSince = 0L
+        }
+        val observationAge = oneBotObservation.observationAgeMs()
+        if (currentNonce != null && observationAge != null && !watchdogObservationEverSucceeded) {
+            watchdogObservationEverSucceeded = true
+            watchdogObservationFirstSuccessAt = now
+        }
+        val observationGrace = if (!watchdogObservationEverSucceeded) Long.MAX_VALUE
+            else (watchdogObservationFirstSuccessAt + RuntimeWatchdogPolicy.FIRST_OBSERVATION_GRACE_MS - now).coerceAtLeast(0L)
+        val healthStable = astrBot.process == ProcessState.RUNNING &&
+            (astrBot.health == HealthState.AVAILABLE || astrBot.health == HealthState.DISABLED)
+        if (healthStable) {
+            if (watchdogStableSince == 0L) watchdogStableSince = now
+        } else {
+            watchdogStableSince = 0L
+        }
+        val stableFor = if (watchdogStableSince > 0L) (now - watchdogStableSince).coerceAtLeast(0L) else 0L
+        val online = !nap.onlineUin.isNullOrBlank()
+        val oneBotState = if (online) oneBotObservation.query(nap.onlineUin) else OneBotState.UNKNOWN
+        val disconnected = nap.running && !nap.starting && online &&
+            (!nap.oneBotListening || oneBotState == OneBotState.DISCONNECTED)
+        if (disconnected) {
+            if (oneBotDisconnectedSince == 0L) oneBotDisconnectedSince = now
+        } else {
+            oneBotDisconnectedSince = 0L
+        }
+        val disconnectedFor = if (oneBotDisconnectedSince > 0L) (now - oneBotDisconnectedSince).coerceAtLeast(0L) else 0L
+        val videoProcessing = runCatching { WatchdogFiles.videoProcessingActive(context, now) }.getOrDefault(false)
+        val guardPaused = runCatching { AccountProtectionRepository(context).isAutoReconnectPaused(now) }.getOrDefault(false)
+        val restarts = recentWatchdogRestarts(now)
+        val interactionGrace = (watchdogInteractionGraceUntil - now).coerceAtLeast(0L)
+        val decision = RuntimeWatchdogPolicy.decide(
+            WatchdogInput(
+                busy = state.busy,
+                videoProcessing = videoProcessing,
+                accountGuardPaused = guardPaused,
+                recentRestartCount = restarts.size,
+                astrBotDesired = astrBot.desiredRunning,
+                astrBotProcess = astrBot.process,
+                astrBotHealth = astrBot.health,
+                astrBotStableForMs = stableFor,
+                observationAgeMs = observationAge,
+                observationEverSucceeded = watchdogObservationEverSucceeded,
+                observationFirstSuccessGraceMs = observationGrace,
+                tickGapMs = tickGap,
+                isInteractive = watchdogInteractive,
+                interactionGraceRemainingMs = interactionGrace,
+                napCatDesired = napcatRepository.desired(),
+                napCatRunning = nap.running,
+                napCatStarting = nap.starting,
+                napCatOnline = online,
+                napCatOneBotListening = nap.oneBotListening,
+                oneBotState = oneBotState,
+                oneBotDisconnectedForMs = disconnectedFor,
+            ),
+        )
+        if (decision.target == WatchdogTarget.NONE) {
+            if (decision.reason == "restart_budget" && now - watchdogBudgetLoggedAt >= 600_000L) {
+                watchdogBudgetLoggedAt = now
+                event("[watchdog] skipped: hourly auto-restart budget exhausted (${restarts.size}/${RuntimeWatchdogPolicy.MAX_RESTARTS_PER_HOUR})")
+            }
+            return
+        }
+        val count = restarts.size + 1
+        restarts.add(now)
+        preferences.edit().putString(WATCHDOG_RESTART_TIMES_KEY, restarts.joinToString(",")).apply()
+        val target = if (decision.target == WatchdogTarget.ASTRBOT) "AstrBot" else "NapCat"
+        val reasonText = watchdogReasonText(decision.reason)
+        event("[watchdog] 自动恢复 $target：原因=${decision.reason}（$reasonText），本小时第 $count/${RuntimeWatchdogPolicy.MAX_RESTARTS_PER_HOUR} 次")
+        val uiMessage = "已自动恢复：$target（$reasonText，本小时第 $count/${RuntimeWatchdogPolicy.MAX_RESTARTS_PER_HOUR} 次）"
+        updateState { it.copy(watchdogRecovery = uiMessage, notice = uiMessage) }
+        oneBotDisconnectedSince = 0L
+        if (decision.target == WatchdogTarget.ASTRBOT) {
+            resetWatchdogBaselines()
+            watchdogInteractionGraceUntil = 0L
+        }
+        val action = if (decision.target == WatchdogTarget.ASTRBOT) "restart" else "napcat-restart"
+        val serviceId = if (decision.target == WatchdogTarget.ASTRBOT) ServiceId.ASTRBOT else null
+        runCatching { RuntimeService.command(context, action, serviceId) }.onFailure {
+            event("[watchdog] 自动恢复提交失败：${SecretRedactor.redact(it.message ?: it.javaClass.simpleName)}")
+        }
+    }
+
+    fun onWatchdogInteractive(source: String) {
+        watchdogInteractive = true
+        watchdogInteractionGraceUntil = System.currentTimeMillis() + RuntimeWatchdogPolicy.INTERACTION_GRACE_MS
+        oneBotDisconnectedSince = 0L
+    }
+
+    fun onWatchdogScreenOff() {
+        watchdogInteractive = false
+        watchdogInteractionGraceUntil = 0L
+    }
+
+    fun onWatchdogDozeExit() {
+        watchdogInteractionGraceUntil = System.currentTimeMillis() + RuntimeWatchdogPolicy.INTERACTION_GRACE_MS
+        oneBotDisconnectedSince = 0L
+    }
+
+    private fun resetWatchdogBaselines() {
+        watchdogStableSince = 0L
+        watchdogObservationNonce = null
+        watchdogObservationEverSucceeded = false
+        watchdogObservationFirstSuccessAt = 0L
+    }
+
+    private fun recentWatchdogRestarts(now: Long): MutableList<Long> {
+        val raw = preferences.getString(WATCHDOG_RESTART_TIMES_KEY, "").orEmpty()
+        return raw.split(',').mapNotNull { it.trim().toLongOrNull() }
+            .filter { now - it in 0..RuntimeWatchdogPolicy.RESTART_WINDOW_MS }
+            .toMutableList()
+    }
+
+    private fun watchdogReasonText(reason: String): String = when (reason) {
+        "event_loop_stale" -> "事件循环卡死或观察快照超时"
+        "astrbot_exited" -> "AstrBot 进程退出"
+        "onebot_disconnected" -> "OneBot 断开超过 2 分钟"
+        "napcat_exited" -> "NapCat 进程退出"
+        else -> reason
+    }
+
     private fun mayStartNapCat(action: String): Boolean = action in setOf(
         "napcat-oneclick", "napcat-start", "napcat-restart", "napcat-refresh-qr", "napcat-after-login", "napcat-reinject",
         "reconcile", "initialize", "desktop-start", "desktop-open", "desktop-qq-start", "desktop-qq-open",
@@ -1518,6 +1681,9 @@ class RuntimeController(private val context: Context, private val scope: Corouti
     }
 
     companion object {
+        private const val WATCHDOG_RESTART_TIMES_KEY = "watchdog_restart_times"
+        private const val WATCHDOG_LAST_TICK_KEY = "watchdog_last_tick_at"
+
         private const val NAPCAT_AUTO_RESUME_TIMEOUT_MS = 150_000L
     }
 }

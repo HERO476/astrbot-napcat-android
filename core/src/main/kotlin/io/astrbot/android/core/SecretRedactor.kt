@@ -10,6 +10,8 @@ object SecretRedactor {
         "(?i)([\\\"']?(?:password|passwd|token|access_token|api_key|apikey|secret|authorization)[\\\"']?\\s*[:=]\\s*)(?:\\\"[^\\\"]*\\\"|'[^']*'|[^\\s,;}]+)"
     )
     private val bearer = Regex("(?i)(Bearer\\s+)[A-Za-z0-9._~+/=-]+")
+    private val bareKey = Regex("(?i)(?<![A-Za-z0-9_])(key=)[^&\\s\"'<>]+")
+    private val jsonKey = Regex("(?i)([\"']key[\"']\\s*:\\s*)(\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|[^\\s,;}]+)")
     private val initial = Regex("(?i)(WebUi Token:\\s*)$initialValue")
     private val initialPassword = Regex(
         """(?i)(\binitial[ \t]+(?:credentials[ \t]*:[^\r\n]*?\bpassword|password)[ \t]*[:=][ \t]*)($initialValue)"""
@@ -42,6 +44,16 @@ object SecretRedactor {
         result = authHeader.replace(result) { it.groupValues[1] + "[已隐藏]" }
         result = bearer.replace(result) { it.groupValues[1] + "[已隐藏]" }
         result = labeled.replace(result) { it.groupValues[1] + "[已隐藏]" }
+        result = bareKey.replace(result) { it.groupValues[1] + "[已隐藏]" }
+        result = jsonKey.replace(result) { match ->
+            val value = match.groupValues[2]
+            val hidden = when {
+                value.startsWith("\"") -> "\"[已隐藏]\""
+                value.startsWith("'") -> "'[已隐藏]'"
+                else -> "[已隐藏]"
+            }
+            match.groupValues[1] + hidden
+        }
         return known.replace(result, "[已隐藏]")
     }
 }

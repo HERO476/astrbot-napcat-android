@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -72,6 +73,7 @@ FFMPEG_TIMEOUT_SECONDS = 25.0
 VIDEO_TOTAL_TIMEOUT_SECONDS = 60.0
 FFMPEG_BIN = "ffmpeg"
 FFPROBE_BIN = "ffprobe"
+VIDEO_PROCESSING_MARKER = Path("/persistent/manager/video-processing.json")
 
 _STRICT_VIDEO_TOKEN_RE = re.compile(r"^(?:\[视频\]|\[CQ:video(?:,[^\]]*)?\])$", re.IGNORECASE)
 _VIDEO_TYPES = frozenset({"video", "movie", "shortvideo"})
@@ -484,10 +486,73 @@ def _image_part(jpeg_bytes: bytes):
         return ImageURLPart(image_url=url).mark_as_temp()
 
 
+def _atomic_write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _is_astrbot_media_temp(path):
+    try:
+        value = Path(str(path))
+        return (
+            value.name.startswith("media_video_")
+            and "temp" in value.parts
+            and "astrbot" in value.parts
+            and "data" in value.parts
+        )
+    except Exception:
+        return False
+
+
+def _remove_temp_media(path):
+    if not path or not _is_astrbot_media_temp(path):
+        return
+    try:
+        Path(str(path)).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _write_video_marker(active=1):
+    try:
+        _atomic_write_json(
+            VIDEO_PROCESSING_MARKER,
+            {"schema": 1, "updatedAt": int(time.time() * 1000), "active": max(1, int(active))},
+        )
+    except Exception:
+        pass
+
+
+def _clear_video_marker():
+    try:
+        VIDEO_PROCESSING_MARKER.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _oversize_notice(size, source, downloaded):
+    megabytes = size / (1024 * 1024)
+    limit = MAX_SIZE_BYTES // (1024 * 1024)
+    if source == "声明大小":
+        tail = "未下载视频"
+    elif downloaded:
+        tail = "已清理临时下载文件"
+    else:
+        tail = "已跳过处理"
+    return _text_part(
+        f"{VIDEO_MARKER} 视频超过 {limit}MB 限制（{source} {megabytes:.1f}MB），"
+        f"已拒绝处理，{tail}；请如实告知当前无法查看该视频。"
+    )
+
+
 class VideoVision(Star):
     def __init__(self, context: Context):
         super().__init__(context)
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_VIDEOS)
+        self._marker_lock = asyncio.Lock()
+        self._active_video_jobs = 0
 
     @filter.on_llm_request()
     async def attach_video_frames(self, event, req):
@@ -513,10 +578,21 @@ class VideoVision(Star):
                 _set_event_extra(event, "video_vision_unsupported", True)
                 return
             async with self._semaphore:
-                parts, frames_count = await asyncio.wait_for(
-                    self._process_videos(components),
-                    timeout=VIDEO_TOTAL_TIMEOUT_SECONDS,
-                )
+                try:
+                    self._active_video_jobs += 1
+                    await self._sync_video_marker()
+                    parts, frames_count = await asyncio.wait_for(
+                        self._process_videos(components),
+                        timeout=VIDEO_TOTAL_TIMEOUT_SECONDS,
+                    )
+                finally:
+                    self._active_video_jobs = max(0, self._active_video_jobs - 1)
+                    try:
+                        await asyncio.shield(self._sync_video_marker())
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
             for part in parts:
                 _append_temp_part(req, part)
             _set_event_extra(event, "video_vision_processed", True)
@@ -532,6 +608,14 @@ class VideoVision(Star):
         except Exception as exc:
             logger.info(f"[video_vision] skipped: {type(exc).__name__}")
 
+    async def _sync_video_marker(self):
+        async with self._marker_lock:
+            count = self._active_video_jobs
+            if count <= 0:
+                await asyncio.to_thread(_clear_video_marker)
+            else:
+                await asyncio.to_thread(_write_video_marker, count)
+
     async def _process_videos(self, components):
         parts = []
         total_frames = 0
@@ -546,98 +630,126 @@ class VideoVision(Star):
         return parts, total_frames
 
     async def _process_one_video(self, component, index: int):
-        try:
-            source_path = await self._resolve_video_path(component)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            source_path = None
-        if not source_path:
-            return [
-                _text_part(
-                    VIDEO_MARKER + " 无法读取视频文件（路径或 URL 不可用）；"
-                    "请保留原消息并如实告知当前无法查看该视频。"
-                )
-            ], 0
         declared_size = _component_file_size(component)
+        if declared_size > MAX_SIZE_BYTES:
+            return [_oversize_notice(declared_size, "声明大小", downloaded=False)], 0
+        source_path = None
+        temp_media_path = None
         try:
-            stat_size = await asyncio.to_thread(lambda: os.path.getsize(source_path))
-        except Exception:
-            stat_size = 0
-        file_size = declared_size if declared_size > 0 else stat_size
-        try:
-            meta = await self._probe_video(source_path)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            reason = str(exc)[:80] or type(exc).__name__
-            return [
-                _text_part(
-                    VIDEO_MARKER + f" 视频解码失败（{reason}），无法查看视频内容；"
-                    "请保留原消息并如实告知当前无法查看该视频，不要假装看到了内容。"
+            try:
+                source_path, temp_media_path = await self._resolve_video_path(component)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                source_path, temp_media_path = None, None
+            if not source_path:
+                sources = _component_source_values(component)
+                has_url = any(str(value).lower().startswith(("http://", "https://")) for value in sources)
+                has_token = any(
+                    value
+                    and not str(value).lower().startswith(("http://", "https://", "file://", "/"))
+                    and not os.path.exists(value)
+                    for value in sources
                 )
-            ], 0
-        duration = float(meta.get("duration") or 0.0)
-        width = int(meta.get("width") or 0)
-        height = int(meta.get("height") or 0)
-        if file_size <= 0:
-            file_size = int(meta.get("size") or 0)
-        over_duration = duration > MAX_DURATION_SECONDS
-        over_size = file_size > MAX_SIZE_BYTES
-        over_limit = over_duration or over_size
-        if over_limit:
-            timestamps = [0.0]
-            note = "视频超过限制，仅抽取首帧/封面"
-            if over_duration:
-                note += f"（时长 {duration:.1f}s > {MAX_DURATION_SECONDS:.0f}s）"
-            if over_size:
-                note += f"（大小 {file_size / (1024 * 1024):.1f}MB > {MAX_SIZE_BYTES // (1024 * 1024)}MB）"
-        else:
-            count = frame_count_for_duration(duration)
-            timestamps = frame_timestamps(duration, count)
-            note = f"按时间均匀抽取 {len(timestamps)} 帧"
-        temp_dir = None
-        try:
-            temp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="astrbot_video_")
-            frames, edge, quality = await self._extract_frames(source_path, timestamps, temp_dir)
-            total_bytes = sum(len(frame) for frame in frames)
-            if total_bytes > MAX_TOTAL_FRAME_BYTES:
-                frames, edge, quality = await self._extract_frames(
-                    source_path, timestamps, temp_dir, max_edge=MIN_EDGE, quality=FALLBACK_JPEG_QUALITY
-                )
-                total_bytes = sum(len(frame) for frame in frames)
-                note += "；已降质以满足帧负载上限"
-            if total_bytes > MAX_TOTAL_FRAME_BYTES:
-                frames = trim_frames_to_budget(frames, MAX_TOTAL_FRAME_BYTES)
-                total_bytes = sum(len(frame) for frame in frames)
-            if not frames:
+                if has_token and not has_url:
+                    return [
+                        _text_part(
+                            VIDEO_MARKER + " 视频 file 令牌无法读取且缺少可用 URL；"
+                            "请重新发送视频或稍后重试，并如实告知当前无法查看该视频。"
+                        )
+                    ], 0
                 return [
-                    _text_part(VIDEO_MARKER + " 视频帧负载超出限制，未附加画面；请如实告知当前无法查看该视频。")
+                    _text_part(
+                        VIDEO_MARKER + " 无法读取视频文件（路径或 URL 不可用）；"
+                        "请保留原消息并如实告知当前无法查看该视频。"
+                    )
                 ], 0
-            resolution = f"{width}x{height}" if width > 0 and height > 0 else "未知"
-            metadata = (
-                f"{VIDEO_MARKER} 视频信息：时长 {duration:.1f}s，分辨率 {resolution}，"
-                f"大小 {file_size / (1024 * 1024):.2f}MB；{note}，最长边 {edge}px，JPEG，"
-                f"共 {len(frames)} 帧，总帧负载 {total_bytes / 1024:.0f}KB。"
-                "以下帧仅作为本轮临时图片，不写入会话历史；请结合视频画面和用户文字自然回复，不要提及抽帧或技术处理。"
-            )
-            parts = [_text_part(metadata)]
-            parts.extend(_image_part(frame) for frame in frames)
-            return parts, len(frames)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            reason = str(exc)[:80] or type(exc).__name__
-            return [
-                _text_part(
-                    VIDEO_MARKER + f" 视频解码失败（{reason}），无法查看视频内容；"
-                    "请保留原消息并如实告知当前无法查看该视频，不要假装看到了内容。"
+            try:
+                stat_size = await asyncio.to_thread(lambda: os.path.getsize(source_path))
+            except Exception:
+                stat_size = 0
+            # Actual size always wins over a smaller declared file_size: never continue
+            # to ffprobe/frames when the resolved file is over the 50MB limit.
+            if stat_size > MAX_SIZE_BYTES:
+                return [_oversize_notice(stat_size, "实际大小", downloaded=temp_media_path is not None)], 0
+            file_size = stat_size if stat_size > 0 else declared_size
+            if file_size > MAX_SIZE_BYTES:
+                return [_oversize_notice(file_size, "实际大小", downloaded=temp_media_path is not None)], 0
+            try:
+                meta = await self._probe_video(source_path)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reason = str(exc)[:80] or type(exc).__name__
+                return [
+                    _text_part(
+                        VIDEO_MARKER + f" 视频解码失败（{reason}），无法查看视频内容；"
+                        "请保留原消息并如实告知当前无法查看该视频，不要假装看到了内容。"
+                    )
+                ], 0
+            duration = float(meta.get("duration") or 0.0)
+            width = int(meta.get("width") or 0)
+            height = int(meta.get("height") or 0)
+            if file_size <= 0:
+                file_size = int(meta.get("size") or 0)
+            over_duration = duration > MAX_DURATION_SECONDS
+            if over_duration:
+                timestamps = [0.0]
+                note = f"视频超过限制，仅抽取首帧/封面（时长 {duration:.1f}s > {MAX_DURATION_SECONDS:.0f}s）"
+            else:
+                count = frame_count_for_duration(duration)
+                timestamps = frame_timestamps(duration, count)
+                note = f"按时间均匀抽取 {len(timestamps)} 帧"
+            temp_dir = None
+            try:
+                temp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="astrbot_video_")
+                frames, edge, quality = await self._extract_frames(source_path, timestamps, temp_dir)
+                total_bytes = sum(len(frame) for frame in frames)
+                if total_bytes > MAX_TOTAL_FRAME_BYTES:
+                    frames, edge, quality = await self._extract_frames(
+                        source_path, timestamps, temp_dir, max_edge=MIN_EDGE, quality=FALLBACK_JPEG_QUALITY
+                    )
+                    total_bytes = sum(len(frame) for frame in frames)
+                    note += "；已降质以满足帧负载上限"
+                if total_bytes > MAX_TOTAL_FRAME_BYTES:
+                    frames = trim_frames_to_budget(frames, MAX_TOTAL_FRAME_BYTES)
+                    total_bytes = sum(len(frame) for frame in frames)
+                if not frames:
+                    return [
+                        _text_part(VIDEO_MARKER + " 视频帧负载超出限制，未附加画面；请如实告知当前无法查看该视频。")
+                    ], 0
+                resolution = f"{width}x{height}" if width > 0 and height > 0 else "未知"
+                metadata = (
+                    f"{VIDEO_MARKER} 视频信息：时长 {duration:.1f}s，分辨率 {resolution}，"
+                    f"大小 {file_size / (1024 * 1024):.2f}MB；{note}，最长边 {edge}px，JPEG，"
+                    f"共 {len(frames)} 帧，总帧负载 {total_bytes / 1024:.0f}KB。"
+                    "以下帧仅作为本轮临时图片，不写入会话历史；请结合视频画面和用户文字自然回复，不要提及抽帧或技术处理。"
                 )
-            ], 0
+                image_parts = await asyncio.gather(
+                    *(asyncio.to_thread(_image_part, frame) for frame in frames)
+                )
+                parts = [_text_part(metadata), *image_parts]
+                return parts, len(frames)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reason = str(exc)[:80] or type(exc).__name__
+                return [
+                    _text_part(
+                        VIDEO_MARKER + f" 视频解码失败（{reason}），无法查看视频内容；"
+                        "请保留原消息并如实告知当前无法查看该视频，不要假装看到了内容。"
+                    )
+                ], 0
+            finally:
+                if temp_dir:
+                    try:
+                        await asyncio.shield(asyncio.to_thread(shutil.rmtree, temp_dir, True))
+                    except Exception:
+                        pass
         finally:
-            if temp_dir:
+            if temp_media_path:
                 try:
-                    await asyncio.shield(asyncio.to_thread(shutil.rmtree, temp_dir, True))
+                    await asyncio.shield(asyncio.to_thread(_remove_temp_media, temp_media_path))
                 except Exception:
                     pass
 
@@ -649,7 +761,8 @@ class VideoVision(Star):
                 if hasattr(result, "__await__"):
                     result = await asyncio.wait_for(result, timeout=20.0)
                 if isinstance(result, str) and os.path.isfile(result):
-                    return os.path.abspath(result)
+                    resolved = os.path.abspath(result)
+                    return resolved, (resolved if _is_astrbot_media_temp(resolved) else None)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -657,8 +770,8 @@ class VideoVision(Star):
         for value in _component_source_values(component):
             candidate = _local_path_from_value(value)
             if candidate:
-                return candidate
-        return None
+                return candidate, None
+        return None, None
 
     async def _probe_video(self, source_path):
         binary = await asyncio.to_thread(_resolve_binary, FFPROBE_BIN)

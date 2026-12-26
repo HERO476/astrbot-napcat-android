@@ -19,7 +19,6 @@ CONFIG_PATH = Path("/persistent/astrbot/data/cmd_config.json")
 ONEBOT_TARGET = Path("/persistent/manager/onebot-observation.json")
 PLATFORM_TARGET = Path("/persistent/manager/platform-observation.json")
 OBSERVE_INTERVAL_SECONDS = 2.0
-FULL_SCAN_INTERVAL_SECONDS = 10.0
 ERROR_LOG_INTERVAL_SECONDS = 60.0
 
 
@@ -67,7 +66,6 @@ class AndroidConnectionObserver(Star):
         self._supported = False
         self._supported_checked = False
         self._config_cache = None
-        self._last_full_scan = 0.0
         self._last_error_log = 0.0
         self.task = asyncio.create_task(self.observe()) if self.nonce else None
 
@@ -174,7 +172,7 @@ class AndroidConnectionObserver(Star):
         if first_error is not None:
             raise first_error
 
-    def _read_config_cached(self, now_monotonic):
+    def _read_config_cached(self):
         mtime_ns = -1
         size = -1
         try:
@@ -184,25 +182,19 @@ class AndroidConnectionObserver(Star):
         except OSError:
             pass
         cache = self._config_cache
-        if (
-            cache is None
-            or now_monotonic - self._last_full_scan >= FULL_SCAN_INTERVAL_SECONDS
-            or cache[0] != mtime_ns
-            or cache[1] != size
-        ):
+        if cache is None or cache[0] != mtime_ns or cache[1] != size:
             config = _read_config_bytes()
             configured = json.loads(config).get("platform", []) or []
             config_digest = hashlib.sha256((self.nonce + ":").encode() + config).hexdigest()
             cache = (mtime_ns, size, config_digest, configured)
             self._config_cache = cache
-            self._last_full_scan = now_monotonic
         return cache
 
     def _write_platform_observation(self, message_platforms, now_monotonic):
         # Only documented adapter lifecycle states, never accounts, credentials,
         # QR codes, error text or message contents. RUNNING is not proof that a
         # remote Webhook callback or message round trip has succeeded.
-        _mtime, _size, config_digest, configured = self._read_config_cached(now_monotonic)
+        _mtime, _size, config_digest, configured = self._read_config_cached()
         entries = []
         for item in message_platforms:
             kind = item["kind"]
