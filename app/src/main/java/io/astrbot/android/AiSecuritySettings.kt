@@ -50,8 +50,12 @@ internal fun AiSecuritySettings(context: Context, onMessage: (String) -> Unit) {
                         busy = true
                         notice = null
                         val result = repo.setThinkingStrength(selected)
-                        notice = result.getOrElse { "保存失败：${it.message ?: it.javaClass.simpleName}" }
-                        onMessage(result.getOrElse { "保存思考强度失败" })
+                        val feedback = result.getOrElse {
+                            if (it is SavedRestartFailure) it.message.orEmpty()
+                            else "保存失败：${it.message ?: it.javaClass.simpleName}"
+                        }
+                        notice = feedback
+                        onMessage(feedback)
                         notes = repo.modelNotes(selected)
                         busy = false
                     }

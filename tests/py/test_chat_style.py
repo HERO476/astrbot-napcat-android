@@ -217,15 +217,26 @@ class ChatStyleBehaviorTest(unittest.TestCase):
         # (the plugin keeps original text instead of sending an empty message).
         self.assertEqual("", self.mod.clean_reply_text("希望这些对你有帮助！"))
 
-        # All bundled personas get the natural-chat line while keeping boundaries and character.
+        # Check what is actually sent to the model. Shared style is appended
+        # by the plugin, while persona-specific instructions stay in the preset.
         doc = json.loads(PERSONAS_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(22, len(doc["personas"]))
         by_id = {item["persona_id"]: item["system_prompt"] for item in doc["personas"]}
+        self.assertEqual(22, len(doc["personas"]))
+        self.assertEqual(22, len(by_id))
         for persona_id, prompt in by_id.items():
-            self.assertIn("像熟人日常聊天", prompt, persona_id)
-            self.assertIn("不写“首先/其次/总之”", prompt, persona_id)
             self.assertIn("# 边界（必须遵守）", prompt, persona_id)
             self.assertIn("不涉黄", prompt, persona_id)
+            for private in (True, False):
+                with self.subTest(persona=persona_id, private=private):
+                    req = FakeRequest(prompt)
+                    event = FakeEvent(private=private)
+                    asyncio.run(self.plugin.inject_chat_style(event, req))
+                    self.assertTrue(req.system_prompt.startswith(prompt.rstrip()))
+                    self.assertEqual(1, req.system_prompt.count(self.mod.CHAT_STYLE_MARKER))
+                    style = req.system_prompt.partition(self.mod.CHAT_STYLE_MARKER)[2]
+                    self.assertIn("像熟人日常聊天", style)
+                    self.assertRegex(style, r"不写[^。\n]*首先[^。\n]*其次[^。\n]*总之")
+                    self.assertIn(self.mod.reply_length_hint(not private), style)
         # The old template-heavy lines were actually replaced, not just appended to.
         self.assertNotIn("先给结论，再给 2-3 条理由", by_id["知性专业"])
         self.assertNotIn("回答尽量给顺序或清单", by_id["执事"])

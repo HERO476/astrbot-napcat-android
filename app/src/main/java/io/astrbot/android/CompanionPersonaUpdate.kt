@@ -36,6 +36,9 @@ data class CompanionPersona(
     val groupName: String = "经典日常",
     val groupOrder: Int = 10,
     val tags: List<String> = emptyList(),
+    val scenes: List<String> = emptyList(),
+    val examples: List<Pair<String, String>> = emptyList(),
+    val upgradeAvailable: Boolean = false,
 ) {
     val displayName: String get() = title.ifBlank { id }
     val summaryOrFallback: String get() = summary.ifBlank {
@@ -93,6 +96,7 @@ class CompanionPersonaRepository(private val context: Context) {
         val presetDefs = presetItems
         val db = openReadOnlyOrNull()
         val rows = mutableMapOf<String, CompanionPersona>()
+        val rawDialogs = mutableMapOf<String, String?>()
         var dbReady = false
         try {
             if (db != null && hasPersonaTable(db)) {
@@ -103,7 +107,8 @@ class CompanionPersonaRepository(private val context: Context) {
                     while (c.moveToNext()) {
                         val id = c.stringOrNull("persona_id") ?: continue
                         val prompt = c.stringOrNull("system_prompt").orEmpty()
-                        val dialogs = parseDialogs(c.stringOrNull("begin_dialogs"))
+                        rawDialogs[id] = c.stringOrNull("begin_dialogs")
+                        val dialogs = parseDialogs(rawDialogs[id])
                         val sort = if ("sort_order" in columns) c.getInt(c.getColumnIndexOrThrow("sort_order")) else 0
                         rows[id] = CompanionPersona(id, prompt, dialogs, inDb = true, preset = id in presetIds, sortOrder = sort)
                     }
@@ -130,11 +135,19 @@ class CompanionPersonaRepository(private val context: Context) {
                 groupName = group.name,
                 groupOrder = group.order,
                 tags = personaTags(o),
+                scenes = parseDialogs(o.optJSONArray("scenes")),
+                examples = o.optJSONArray("examples")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { i ->
+                        arr.optJSONObject(i)?.let { it.getString("user") to it.getString("assistant") }
+                    }
+                }.orEmpty(),
             )
             // Overlay file-side metadata/category; keep the user's DB prompt/dialogs untouched.
             row?.copy(preset = true, sortOrder = o.optInt("sort_order", row.sortOrder),
                 title = meta.title, summary = meta.summary, category = meta.category,
-                groupId = meta.groupId, groupName = meta.groupName, groupOrder = meta.groupOrder, tags = meta.tags)
+                groupId = meta.groupId, groupName = meta.groupName, groupOrder = meta.groupOrder, tags = meta.tags,
+                examples = meta.examples, scenes = meta.scenes,
+                upgradeAvailable = matchesPrevious(o, row.prompt, rawDialogs[id]))
                 ?: meta
         }.sortedBy { it.sortOrder }
         val custom = rows.values.filter { it.id !in presetIds }.sortedBy { it.sortOrder }
@@ -220,6 +233,60 @@ class CompanionPersonaRepository(private val context: Context) {
         }
     }
 
+    // Match both fields byte-for-byte after decoding the two strings. A blank or
+    // extra line is an edit, even if the normal editor hides it.
+    private fun matchesPrevious(item: JSONObject, prompt: String, raw: String?): Boolean {
+        val expected = item.optString("previous_content_sha256")
+        if (expected.length != 64 || raw.isNullOrBlank()) return false
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return false
+        if (arr.length() != 2 || arr.opt(0) !is String || arr.opt(1) !is String) return false
+        val fields = listOf(prompt, arr.getString(0), arr.getString(1))
+        if (fields.any { '\u0000' in it }) return false
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(fields.joinToString("\u0000").toByteArray(Charsets.UTF_8))
+        return java.math.BigInteger(1, digest).toString(16).padStart(64, '0') == expected
+    }
+
+    suspend fun upgradePresets(ids: Set<String>): Result<Unit> = runCatching {
+        if (ids.isNotEmpty()) CompanionRuntimeControl.withAstrBotStopped(context) {
+            withContext(Dispatchers.IO) { openWritable().use { upgradePresetsInDb(it, ids) } }
+        }
+    }
+
+    internal fun upgradePresetsInDb(db: SQLiteDatabase, ids: Set<String>) {
+        db.beginTransaction()
+        try {
+            val timestamp = "updated_at" in columns(db)
+            val query = "SELECT system_prompt, begin_dialogs FROM personas WHERE persona_id = ?"
+            for (item in presetItems) {
+                val id = item.getString("persona_id")
+                if (id !in ids) continue
+                val args = arrayOf(id)
+                // The snapshot may be stale. Recheck while holding the write transaction.
+                val original = db.rawQuery(query, args).use { c ->
+                    c.moveToFirst() && matchesPrevious(item, c.getString(0).orEmpty(), c.getString(1))
+                }
+                if (!original) continue
+                val prompt = item.getString("system_prompt")
+                val dialogs = item.getJSONArray("begin_dialogs").toString()
+                val values = android.content.ContentValues().apply {
+                    put("system_prompt", prompt)
+                    put("begin_dialogs", dialogs)
+                    if (timestamp) put("updated_at", nowStamp())
+                }
+                check(db.update("personas", values, "persona_id = ?", args) == 1) { "人格更新失败「$id」" }
+                db.rawQuery(query, args).use { c ->
+                    check(c.moveToFirst() && c.getString(0) == prompt && c.getString(1) == dialogs) {
+                        "人格更新读回校验失败「$id」"
+                    }
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     suspend fun savePersona(id: String, prompt: String, dialogs: List<String>): Result<Unit> {
         if (prompt.isBlank()) return Result.failure(IllegalArgumentException("人格提示词不能为空"))
         return runCatching {
@@ -244,10 +311,10 @@ class CompanionPersonaRepository(private val context: Context) {
 
     suspend fun deletePersona(id: String): Result<Unit> {
         if (id == "default") return Result.failure(IllegalArgumentException("系统默认人格不可删除"))
-        if (readDefaultId() == id) return Result.failure(IllegalStateException("请先把默认人格切换到其他人格再删除"))
         return runCatching {
             CompanionRuntimeControl.withAstrBotStopped(context) {
                 withContext(Dispatchers.IO) {
+                    check(readDefaultId() != id) { "请先把默认人格切换到其他人格再删除" }
                     openWritable().use { db ->
                         val deleted = db.delete("personas", "persona_id = ?", arrayOf(id))
                         check(deleted > 0) { "未找到人格「$id」" }
@@ -270,7 +337,7 @@ class CompanionPersonaRepository(private val context: Context) {
                         val values = android.content.ContentValues()
                         values.put("persona_id", id)
                         values.put("system_prompt", preset.optString("system_prompt"))
-                        values.put("begin_dialogs", JSONArray(preset.optJSONArray("begin_dialogs") ?: JSONArray()).toString())
+                        values.put("begin_dialogs", (preset.optJSONArray("begin_dialogs") ?: JSONArray()).toString())
                         putJsonColumn(values, "tools", preset, columns)
                         putJsonColumn(values, "skills", preset, columns)
                         putNullableString(values, "custom_error_message", preset.optString("custom_error_message").takeIf { it.isNotBlank() && it != "null" }, columns)
@@ -297,7 +364,13 @@ class CompanionPersonaRepository(private val context: Context) {
         CompanionRuntimeControl.withAstrBotStopped(context) {
             withContext(Dispatchers.IO) {
                 check(configFile.isFile) { "尚未生成 AstrBot 配置：请先一键准备并启动一次 AstrBot" }
-                val doc = JSONObject(configFile.readText().removePrefix("\uFEFF"))
+                // The confirmation dialog may have outlived the row or a service shutdown.
+                val exists = openReadOnlyOrNull()?.use { db ->
+                    db.rawQuery("SELECT 1 FROM personas WHERE persona_id = ?", arrayOf(id)).use { it.moveToFirst() }
+                }
+                check(exists == true) { "人格「$id」已不存在或数据库不可用，请刷新后重新选择" }
+                val latest = configFile.readText()
+                val doc = JSONObject(latest.removePrefix("\uFEFF"))
                 val runner = doc.optJSONObject("agent_runner") ?: JSONObject().also { doc.put("agent_runner", it) }
                 val cfg = runner.optJSONObject("config") ?: JSONObject().also { runner.put("config", it) }
                 if (runner.optString("runner_type") == "local") {
@@ -306,6 +379,7 @@ class CompanionPersonaRepository(private val context: Context) {
                 } else {
                     cfg.put("persona_id", id)
                 }
+                check(configFile.readText() == latest) { "配置已被其他操作修改，请刷新后重试" }
                 DurableFiles.write(configFile, doc)
                 val back = JSONObject(configFile.readText().removePrefix("\uFEFF"))
                 val rr = back.optJSONObject("agent_runner")?.optJSONObject("config")

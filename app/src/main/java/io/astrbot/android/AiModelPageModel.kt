@@ -418,17 +418,16 @@ internal suspend fun applyExistingModelAdd(
     clearTestResults: (Set<String>) -> Unit,
     markAdded: (String) -> Unit,
 ): Result<String> {
-    if (existing.enable != requestedEnable) {
+    val edit = if (existing.enable != requestedEnable) {
         val resolvedSource = source
             ?: return Result.failure(IllegalStateException("未找到来源: ${existing.sourceId}"))
-        val edit = updateEnabled(resolvedSource, existing, requestedEnable)
-        if (edit.isFailure) {
-            return Result.failure(edit.exceptionOrNull() ?: IllegalStateException("保存启用状态失败"))
-        }
+        updateEnabled(resolvedSource, existing, requestedEnable)
+    } else Result.success(Unit)
+    if (edit.writeCommitted) {
+        clearTestResults(setOf(existing.id))
+        markAdded(existing.id)
     }
-    clearTestResults(setOf(existing.id))
-    markAdded(existing.id)
-    return Result.success(existing.id)
+    return edit.map { existing.id }
 }
 
 private fun sha256Hex(text: String): String {

@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -112,6 +113,8 @@ internal fun AiScreen(
     val expanded = layout == CompanionWidthClass.EXPANDED
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
+    val listScroll = rememberScrollState()
+    val modelPane = rememberSaveableStateHolder()
     var selectedModelId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingModelId by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingModelId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -122,6 +125,11 @@ internal fun AiScreen(
     val groups = remember(snapshot) { visibleAiGroups(snapshot) }
     val visibleModels = remember(snapshot) { groups.flatMap { it.models } }
     val catalogProviders = remember(snapshot) { repo.catalogProviders() }
+    LaunchedEffect(expanded, visibleModels) {
+        if (expanded && visibleModels.isNotEmpty() && visibleModels.none { it.id == selectedModelId }) {
+            selectedModelId = (visibleModels.firstOrNull { it.enable } ?: visibleModels.firstOrNull())?.id
+        }
+    }
 
     LaunchedEffect(Unit) {
         // Background auto-testing is app-level; the page only refreshes/display persisted results.
@@ -129,16 +137,11 @@ internal fun AiScreen(
     }
 
     val sourceList: @Composable () -> Unit = {
-        Text(
-            "看图说明：私聊、群聊 @机器人、群聊不 @只发图 三种场景的图片都会交给模型。模型图片能力分三态：支持图片 / 不支持图片（明确写入 modalities，如 [text, tool_use]）/ 未声明（旧配置缺少 modalities，按 AstrBot 默认不过滤图片）；请在「编辑模型」中明确选择并保存。明确不支持图片的模型收到图片会回复“当前模型不支持图片”，不会静默忽略；群聊纯 mface 表情仍跳过。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
         if (groups.isEmpty()) {
-            ManagerSection("AI 模型") {
-                Text("尚未添加模型", style = MaterialTheme.typography.titleMedium)
+            ManagerSection("添加第一个模型") {
+                ManagerGlyph(R.drawable.ic_ai)
                 Text(
-                    "当前页面只展示已添加/已配置的模型，不展示全部可选提供商。点击下方「添加模型」，先选择提供商，再选择或输入模型；配置 API Key 并启用后会自动加入连通测试队列。",
+                    "选择提供商，填写 API Key，启用模型后即可测试。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -163,13 +166,13 @@ internal fun AiScreen(
                         }
                         Surface(
                             shape = RoundedCornerShape(50),
-                            color = if (group.keyConfigured) Color(0xFFDDF6EC) else MaterialTheme.colorScheme.errorContainer,
+                            color = if (group.keyConfigured) MaterialTheme.colorScheme.tertiary.copy(alpha = .12f) else MaterialTheme.colorScheme.errorContainer,
                         ) {
                             Text(
                                 if (group.keyConfigured) "Key 已配置" else "Key 未配置",
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (group.keyConfigured) Color(0xFF0B6B4F) else MaterialTheme.colorScheme.onErrorContainer,
+                                color = if (group.keyConfigured) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onErrorContainer,
                             )
                         }
                     }
@@ -206,7 +209,7 @@ internal fun AiScreen(
                                         Text(
                                             "${model.id} · ${if (model.enable) "已启用" else "已停用"} · $visionLabel",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (model.enable) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (model.enable) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                     Switch(
@@ -229,7 +232,7 @@ internal fun AiScreen(
                                     Text(
                                         aiTestResultText(testResult),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (testResult.ok) Color(0xFF159B71) else MaterialTheme.colorScheme.error,
+                                        color = if (testResult.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
                                     )
                                 } else {
                                     val testingNow = autoProgress.running && autoProgress.currentModelId == model.id
@@ -242,7 +245,10 @@ internal fun AiScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     TouchTextButton(
                                         onClick = {
-                                            if (expanded) selectedModelId = model.id else editingModelId = model.id
+                                            if (expanded) selectedModelId = model.id else {
+                                                modelPane.removeState(model.id)
+                                                editingModelId = model.id
+                                            }
                                         },
                                         enabled = !busy,
                                     ) { Text("编辑") }
@@ -265,6 +271,17 @@ internal fun AiScreen(
                 }
             }
         }
+        var help by rememberSaveable { mutableStateOf(false) }
+        TextButton(onClick = { help = !help }, modifier = Modifier.heightIn(min = 48.dp)) {
+            Icon(painterResource(R.drawable.ic_info), null, Modifier.size(17.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (help) "收起图片能力说明" else "模型如何处理图片？")
+        }
+        if (help) Text(
+            "私聊、群聊 @ 机器人和群聊单发图片都会交给模型处理，群聊纯 mface 表情除外。可在编辑模型时声明图片能力。未声明时沿用 AstrBot 默认设置，明确不支持时会回复提示。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 
     if (expanded) {
@@ -273,13 +290,13 @@ internal fun AiScreen(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Column(
-                Modifier.weight(0.42f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                Modifier.weight(0.43f).fillMaxHeight().verticalScroll(listScroll),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (!snapshot.configReady) {
-                    ManagerNotice("配置未生成", "尚未生成 AstrBot 配置：请先在首页一键准备并启动一次 AstrBot；在此之前可提前加密保存 API Key。", false) {}
+                    ManagerNotice("配置未生成", "首次启动 AstrBot 后生成配置。现在可先保存 API Key。", false)
                 }
-                snapshot.error?.let { ManagerNotice("AI 配置错误", it.take(200), true) {} }
+                snapshot.error?.let { ManagerNotice("AI 配置错误", it.take(200), true) }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ManagerActionButton("刷新", { scope.launch { runCatching { repo.refresh() } } }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
@@ -287,7 +304,7 @@ internal fun AiScreen(
                         ManagerActionButton("添加模型", { showAddModelFlow = true }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy)
                     }
                 }
-                AiAutoTestControls(
+                if (visibleModels.isNotEmpty()) AiAutoTestControls(
                     progress = autoProgress,
                     enabled = !busy && !autoProgress.running && visibleModels.isNotEmpty(),
                     onRunManual = {
@@ -310,36 +327,45 @@ internal fun AiScreen(
                 val selected = visibleModels.firstOrNull { it.id == selectedModelId }
                 val selectedSource = selected?.let { model -> snapshot.sources.firstOrNull { it.id == model.sourceId } }
                 if (selected == null || selectedSource == null) {
-                    ManagerSection("模型详情") {
+                    ManagerSection(if (visibleModels.isEmpty()) "接入步骤" else "模型详情") {
                         if (snapshot.error != null) {
                             Text("配置加载失败：${snapshot.error}", style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error)
+                        } else if (visibleModels.isEmpty()) {
+                            StatusLine("第一步", "选择模型提供商")
+                            StatusLine("第二步", "选择或输入模型名称")
+                            StatusLine("第三步", "填写密钥并启用模型")
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text("启用后自动测试连接。测试结果会显示在模型名称下方。",
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         } else {
                             Text("从左侧列表选择模型后，可在此编辑模型 ID、Base URL、超时、代理与 API Key，并进行启停、保存、连通测试或删除。",
                                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 } else {
-                    ExpandedAiEditor(
-                        source = selectedSource, model = selected, testResult = snapshot.testResults[selected.id],
-                        repo = repo, busy = busy, onBusyChange = { busy = it }, onMessage = onMessage,
-                        onDeleted = {
-                            selectedModelId = null
-                            if (editingModelId == selected.id) editingModelId = null
-                        },
-                    )
+                    modelPane.SaveableStateProvider(selected.id) {
+                        ExpandedAiEditor(
+                            source = selectedSource, model = selected, testResult = snapshot.testResults[selected.id],
+                            repo = repo, busy = busy, onBusyChange = { busy = it }, onMessage = onMessage,
+                            onDeleted = {
+                                selectedModelId = null
+                                if (editingModelId == selected.id) editingModelId = null
+                            },
+                        )
+                    }
                 }
             }
         }
     } else {
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.fillMaxSize().verticalScroll(listScroll).padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!snapshot.configReady) {
-                ManagerNotice("配置未生成", "尚未生成 AstrBot 配置：请先在首页一键准备并启动一次 AstrBot；在此之前可提前加密保存 API Key。", false) {}
+                ManagerNotice("配置未生成", "首次启动 AstrBot 后生成配置。现在可先保存 API Key。", false)
             }
-            snapshot.error?.let { ManagerNotice("AI 配置错误", it.take(200), true) {} }
+            snapshot.error?.let { ManagerNotice("AI 配置错误", it.take(200), true) }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton("刷新", { scope.launch { runCatching { repo.refresh() } } }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !busy)
@@ -347,7 +373,7 @@ internal fun AiScreen(
                     ManagerActionButton("添加模型", { showAddModelFlow = true }, Modifier.weight(1f), ActionTone.PRIMARY, enabled = !busy)
                 }
             }
-            AiAutoTestControls(
+            if (visibleModels.isNotEmpty()) AiAutoTestControls(
                 progress = autoProgress,
                 enabled = !busy && !autoProgress.running && visibleModels.isNotEmpty(),
                 onRunManual = {
@@ -365,7 +391,7 @@ internal fun AiScreen(
         }
     }
 
-    if (!expanded) {
+    if (editingModelId != null) {
         val editingModel = visibleModels.firstOrNull { it.id == editingModelId }
         val editingSource = editingModel?.let { m -> snapshot.sources.firstOrNull { it.id == m.sourceId } }
         if (editingModel != null && editingSource != null) {
@@ -388,13 +414,12 @@ internal fun AiScreen(
                     deletingModelId = null
                     scope.launch {
                         busy = true
-                        repo.deleteModel(deletingModel.id)
-                            .onSuccess {
-                                if (selectedModelId == deletingModel.id) selectedModelId = null
-                                if (editingModelId == deletingModel.id) editingModelId = null
-                                onMessage("已删除模型 ${deletingModel.id}")
-                            }
-                            .onFailure { onMessage(it.message ?: "删除失败") }
+                        val result = repo.deleteModel(deletingModel.id)
+                        if (result.writeCommitted) {
+                            if (selectedModelId == deletingModel.id) selectedModelId = null
+                            if (editingModelId == deletingModel.id) editingModelId = null
+                        }
+                        onMessage(result.fold({ "已删除模型 ${deletingModel.id}" }, { it.message ?: "删除失败" }))
                         busy = false
                     }
                 }) { Text("删除") }
@@ -448,13 +473,10 @@ private fun AiAutoTestControls(
     enabled: Boolean,
     onRunManual: () -> Unit,
 ) {
-    ManagerSection("自动测试") {
-        ManagerActionButton("自动测试", onRunManual, Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = enabled)
-        Text(
-            "应用启动后在后台自动串行测试所有已启用且尚未测试的模型（未打开本页也会执行并持久化）；同一进程内每项只自动测一次，失败项保持失败、不自动无限重试；停用模型不会自动测试；配置或 Key 变更会清除旧结果并重新排队；网络不可用时不误记失败。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+    ManagerSection("连通测试") {
+        Text("启用模型后自动测试连接。配置或密钥变更后会重新测试。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        ManagerActionButton("重新测试", onRunManual, Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = enabled)
         if (progress.running) {
             val total = progress.total.coerceAtLeast(0)
             val fraction = if (total > 0) progress.completed.toFloat() / total else 0f
@@ -488,7 +510,7 @@ private fun ExpandedAiEditor(
     var apiBase by rememberSaveable(model.id) { mutableStateOf(source.apiBase) }
     var timeout by rememberSaveable(model.id) { mutableStateOf(source.timeout.toString()) }
     var proxy by rememberSaveable(model.id) { mutableStateOf(source.proxy) }
-    var key by rememberSaveable(model.id) { mutableStateOf("") }
+    var key by remember(model.id) { mutableStateOf("") }
     var enabled by rememberSaveable(model.id) { mutableStateOf(model.enable) }
     val initialVisionCapability = modelVisionCapability(model)
     var supportsImage by rememberSaveable(model.id) { mutableStateOf(initialVisionCapability == ModelVisionCapability.SUPPORTED) }
@@ -541,7 +563,7 @@ private fun ExpandedAiEditor(
             Text((if (testResult.ok) "✓ " else "✗ ") + testResult.message +
                 (testResult.latencyMs?.let { "（${it} ms）" } ?: ""),
                 style = MaterialTheme.typography.bodySmall,
-                color = if (testResult.ok) Color(0xFF159B71) else MaterialTheme.colorScheme.error)
+                color = if (testResult.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error)
         } else {
             Text("尚未测试", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -556,10 +578,8 @@ private fun ExpandedAiEditor(
                     val visionOverride: Boolean? = if (visionTouched || initialVisionCapability != ModelVisionCapability.UNDECLARED) supportsImage else null
                     val result = repo.saveModelEdit(source.id, model.id, modelId, apiBase, timeoutValue, proxy, enabled, key.takeIf { it.isNotBlank() }, supportsImage = visionOverride)
                     onBusyChange(false)
-                    result.onSuccess {
-                        key = ""
-                        onMessage("已保存 ${model.id}")
-                    }.onFailure { onMessage(it.message ?: "保存失败") }
+                    if (result.writeCommitted) key = ""
+                    onMessage(result.fold({ "已保存 ${model.id}" }, { it.message ?: "保存失败" }))
                 }
             }
         }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !busy)
@@ -586,9 +606,9 @@ private fun ExpandedAiEditor(
                     confirmDelete = false
                     scope.launch {
                         onBusyChange(true)
-                        repo.deleteModel(model.id)
-                            .onSuccess { onMessage("已删除模型 ${model.id}"); onDeleted() }
-                            .onFailure { onMessage(it.message ?: "删除失败") }
+                        val result = repo.deleteModel(model.id)
+                        if (result.writeCommitted) onDeleted()
+                        onMessage(result.fold({ "已删除模型 ${model.id}" }, { it.message ?: "删除失败" }))
                         onBusyChange(false)
                     }
                 }) { Text("删除") }
@@ -735,7 +755,7 @@ private fun AddModelFlowDialog(
                                         Text(
                                             if (keyConfigured) "Key 已配置" else "Key 未配置",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (keyConfigured) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = if (keyConfigured) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                     Text("${entry.id} · ${providerTypeLabel(entry.type)}",
@@ -779,8 +799,12 @@ private fun AddModelFlowDialog(
                         else "已添加模型 $name（当前未配置 Key，暂未启用；配置 Key 后启用会自动测试）",
                     )
                 }.onFailure {
-                    error = it.message ?: "添加失败"
-                    onMessage(error ?: "添加失败")
+                    if (it is SavedRestartFailure) {
+                        onDone(it.message.orEmpty())
+                    } else {
+                        error = it.message ?: "添加失败"
+                        onMessage(error ?: "添加失败")
+                    }
                 }
             }
         }
@@ -802,7 +826,7 @@ private fun AddModelFlowDialog(
                         Text(
                             if (keyConfigured) "Key 已配置" else "Key 未配置（新模型会先保存为停用）",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (keyConfigured) Color(0xFF159B71) else MaterialTheme.colorScheme.error,
+                            color = if (keyConfigured) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
                             modifier = Modifier.weight(1f),
                         )
                         if (!keyConfigured) {
@@ -994,6 +1018,7 @@ internal fun QqScreen(
     var confirmReinstall by rememberSaveable { mutableStateOf(false) }
     var installingDeb by remember { mutableStateOf(false) }
     var directQqBusy by remember { mutableStateOf(false) }
+    val controlsScroll = rememberScrollState()
     val logsVisible = expanded || showLogs
 
     val pickDeb = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -1049,29 +1074,8 @@ internal fun QqScreen(
     val account = napcat.onlineUin
     val controls: @Composable () -> Unit = {
         val errorText = if (napcat.starting) null else (napcat.error ?: manager.error)
-        errorText?.let { ManagerNotice("QQ 接管错误", it.take(260), true) {} }
+        errorText?.let { ManagerNotice("QQ 接管错误", it.take(260), true) }
         ManagerSection("QQ 接管状态") {
-            StatusLine("运行环境", if (manager.componentsReady) "已就绪" else if (manager.environmentInstalled) "基础环境已安装，组件待完成" else "未初始化",
-                manager.componentsReady)
-            StatusLine("桌面组件", if (desktop.configuration.installed) (if (desktop.running) "已安装 · 运行中" else "已安装 · 未运行") else "未安装",
-                desktop.configuration.installed)
-            StatusLine("QQ / NapCat", when {
-                !configuration.programInstalled -> "NapCat 未释放"
-                !configuration.qqInstalled -> "Linux QQ 未安装"
-                !configuration.injected -> "注入待修复"
-                else -> "NapCat ${configuration.version ?: ""} 已就绪"
-            }, configuration.injected && configuration.qqInstalled)
-            StatusLine("NapCat 进程", when {
-                napcat.running -> "运行中"
-                napcat.starting -> "启动中…（${napCatStartStepLabel(napcat.startStep)}，已用 ${napcatElapsed}s / 上限 120s）"
-                else -> "已停止" + if (napcat.lastStartDurationMs > 0L) "（上次启动 ${napcat.lastStartDurationMs / 1000}s）" else ""
-            }, napcat.running)
-            StatusLine("noVNC 二维码桌面", when {
-                !desktop.running -> "桌面未运行"
-                desktop.webUiReady -> "已就绪（Xvfb + x11vnc 5920 + noVNC 6081）"
-                desktop.vncReady -> "x11vnc 已监听，等待 noVNC"
-                else -> "桌面启动中（Xvfb/x11vnc/noVNC）"
-            }, desktop.webUiReady)
             StatusLine("QQ 登录", when {
                 !account.isNullOrBlank() -> "已登录 · $account"
                 napcat.running && napcat.qrScanned -> "已扫码，请在手机 QQ 上确认登录…"
@@ -1097,11 +1101,6 @@ internal fun QqScreen(
             } else {
                 StatusLine("登录二维码", "已登录，无需扫码", true)
             }
-            StatusLine("OneBot 反向 WS", if (napcat.astrBotPlatform) "已写入 AstrBot 配置" else "未配置", napcat.astrBotPlatform)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PortChip("OneBot 3001", probe.oneBotListening || napcat.oneBotListening)
-                PortChip("AstrBot 6199", probe.astrBotListening || napcat.astrBotListening)
-            }
             if (manager.busy || napcat.busy || installingDeb) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(
@@ -1118,80 +1117,124 @@ internal fun QqScreen(
                 }
             }
             ManagerActionButton("QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = true)
+            var showDetails by rememberSaveable { mutableStateOf(false) }
+            if (account.isNullOrBlank()) Text("首次接管会自动准备环境，下载并校验 Linux QQ，然后显示登录二维码。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = { showDetails = !showDetails }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (showDetails) "收起运行详情" else "查看运行环境、端口与启动项")
+            }
+            if (showDetails) {
+                StatusLine("运行环境", if (manager.componentsReady) "已就绪" else if (manager.environmentInstalled) "基础环境已安装，组件待完成" else "未初始化",
+                    manager.componentsReady)
+                StatusLine("桌面组件", if (desktop.configuration.installed) (if (desktop.running) "已安装 · 运行中" else "已安装 · 未运行") else "未安装",
+                    desktop.configuration.installed)
+                StatusLine("QQ / NapCat", when {
+                    !configuration.programInstalled -> "NapCat 未释放"
+                    !configuration.qqInstalled -> "Linux QQ 未安装"
+                    !configuration.injected -> "注入待修复"
+                    else -> "NapCat ${configuration.version ?: ""} 已就绪"
+                }, configuration.injected && configuration.qqInstalled)
+                StatusLine("NapCat 进程", when {
+                    napcat.running -> "运行中"
+                    napcat.starting -> "启动中…（${napCatStartStepLabel(napcat.startStep)}，已用 ${napcatElapsed}s / 上限 120s）"
+                    else -> "已停止" + if (napcat.lastStartDurationMs > 0L) "（上次启动 ${napcat.lastStartDurationMs / 1000}s）" else ""
+                }, napcat.running)
+                StatusLine("noVNC 二维码桌面", when {
+                    !desktop.running -> "桌面未运行"
+                    desktop.webUiReady -> "已就绪（Xvfb + x11vnc 5920 + noVNC 6081）"
+                    desktop.vncReady -> "x11vnc 已监听，等待 noVNC"
+                    else -> "桌面启动中（Xvfb/x11vnc/noVNC）"
+                }, desktop.webUiReady)
+                StatusLine("OneBot 反向 WS", if (napcat.astrBotPlatform) "已写入 AstrBot 配置" else "未配置", napcat.astrBotPlatform)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PortChip("OneBot 3001", probe.oneBotListening || napcat.oneBotListening)
+                    PortChip("AstrBot 6199", probe.astrBotListening || napcat.astrBotListening)
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton("好友私聊设置", { onNavigate(CompanionScreen.CHAT_SETTINGS_PRIVATE) },
-                    Modifier.weight(1f), ActionTone.ACCENT, enabled = true)
+                    Modifier.weight(1f), ActionTone.NEUTRAL, enabled = true)
                 ManagerActionButton("群聊设置", { onNavigate(CompanionScreen.CHAT_SETTINGS_GROUP) },
-                    Modifier.weight(1f), ActionTone.ACCENT, enabled = true)
+                    Modifier.weight(1f), ActionTone.NEUTRAL, enabled = true)
             }
-            Text("首次使用会先准备内置运行环境，再自动下载并校验 Linux QQ、释放 NapCat、写入 OneBot 配置并启动桌面二维码；失败可重试或手动选择本地 deb。",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ManagerActionButton(if (desktop.running || napcat.running || napcat.starting) "打开二维码桌面" else "启动桌面二维码", {
-                    if (desktop.running || napcat.running || napcat.starting) {
-                        runCatching { context.startActivity(Intent(context, DesktopWebUiActivity::class.java)) }
-                    } else {
-                        runCatching { RuntimeService.command(context, "desktop-start") }
-                        onMessage("正在启动桌面，稍后再次点击打开二维码")
+            if (showDetails || napcat.running || napcat.starting || configuration.qqInstalled || desktop.running) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    ManagerActionButton(if (desktop.running || napcat.running || napcat.starting) "打开二维码桌面" else "启动桌面二维码", {
+                        if (desktop.running || napcat.running || napcat.starting) {
+                            runCatching { context.startActivity(Intent(context, DesktopWebUiActivity::class.java)) }
+                        } else {
+                            runCatching { RuntimeService.command(context, "desktop-start") }
+                            onMessage("正在启动桌面，稍后再次点击打开二维码")
+                        }
+                    }, Modifier.weight(1f), ActionTone.ACCENT, enabled = true)
+                    val startingNow = napcat.starting
+                    ManagerActionButton(
+                        when {
+                            startingNow -> "取消启动"
+                            napcat.running -> "停止 NapCat"
+                            else -> "启动 NapCat"
+                        },
+                        { runCatching { RuntimeService.command(context, if (startingNow || napcat.running) "napcat-stop" else "napcat-start") } },
+                        Modifier.weight(1f),
+                        if (startingNow || napcat.running) ActionTone.STOP else ActionTone.START,
+                        enabled = when {
+                            startingNow -> true
+                            napcat.running -> true
+                            else -> !manager.busy && configuration.injected && configuration.qqInstalled
+                        },
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    ManagerActionButton("刷新二维码", {
+                        runCatching { RuntimeService.command(context, "napcat-refresh-qr") }
+                            .onFailure { onMessage(it.message ?: "刷新二维码失败") }
+                    }, Modifier.weight(1f), ActionTone.RESTART,
+                        enabled = !manager.busy && configuration.injected && napcat.running && account.isNullOrBlank())
+                    ManagerActionButton("重启 QQ 窗口", {
+                        runCatching { RuntimeService.command(context, "napcat-restart") }
+                    }, Modifier.weight(1f), ActionTone.RESTART, enabled = !manager.busy && configuration.injected && configuration.qqInstalled)
+                }
+            }
+        }
+        ManagerSection("高级维护", padded = false) {
+            var maintenance by rememberSaveable { mutableStateOf(false) }
+            ManagerSettingsRow(if (maintenance) "收起维护工具" else "安装与修复",
+                R.drawable.ic_restart, "本地安装包、账号应用与 NapCat 修复",
+                divider = maintenance) { maintenance = !maintenance }
+            if (maintenance) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ManagerActionButton(if (directQqBusy) "正在启动 QQ…" else "直接启动 QQ（不注入）", {
+                        directQqBusy = true
+                        runCatching { RuntimeService.command(context, "napcat-direct-qq") }
+                            .onFailure { onMessage(it.message ?: "直接启动 QQ 失败") }
+                        onMessage("已切到桌面 QQ 登录（不注入 NapCat）；直接 QQ 与 NapCat 的 HOME 独立、登录态不共享，切回 NapCat 后仍需在二维码页重新扫码")
+                        scope.launch { delay(800); directQqBusy = false }
+                    }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL,
+                        enabled = !manager.busy && configuration.qqInstalled && !directQqBusy)
+                    if (!configuration.injected && configuration.qqInstalled) {
+                        ManagerActionButton("重新注入 NapCat 并启动", {
+                            runCatching { RuntimeService.command(context, "napcat-reinject") }
+                        }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
                     }
-                }, Modifier.weight(1f), ActionTone.ACCENT, enabled = true)
-                val startingNow = napcat.starting
-                ManagerActionButton(
-                    when {
-                        startingNow -> "取消启动"
-                        napcat.running -> "停止 NapCat"
-                        else -> "启动 NapCat"
-                    },
-                    { runCatching { RuntimeService.command(context, if (startingNow || napcat.running) "napcat-stop" else "napcat-start") } },
-                    Modifier.weight(1f),
-                    if (startingNow || napcat.running) ActionTone.STOP else ActionTone.START,
-                    enabled = when {
-                        startingNow -> true
-                        napcat.running -> true
-                        else -> !manager.busy && configuration.injected && configuration.qqInstalled
-                    },
-                )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        ManagerActionButton("登录后应用账号", {
+                            runCatching { RuntimeService.command(context, "napcat-after-login") }
+                        }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !manager.busy && napcat.running && !account.isNullOrBlank())
+                        ManagerActionButton("修复注入/刷新", {
+                            runCatching { RuntimeService.command(context, "napcat-refresh") }
+                        }, Modifier.weight(1f), ActionTone.RESTART, enabled = !manager.busy)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        ManagerActionButton(if (installingDeb) "正在准备 deb…" else "手动选择 QQ deb", {
+                            pickDeb.launch(arrayOf("application/vnd.debian.binary-package", "application/octet-stream", "*/*"))
+                        }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !manager.busy && !installingDeb)
+                        ManagerActionButton("重装 QQ", { confirmReinstall = true }, Modifier.weight(1f), ActionTone.STOP, enabled = !manager.busy)
+                    }
+                    ManagerActionButton("重放内置 NapCat 包", {
+                        runCatching { RuntimeService.command(context, "napcat-bootstrap") }
+                    }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = !manager.busy)
+                }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ManagerActionButton("刷新二维码", {
-                    runCatching { RuntimeService.command(context, "napcat-refresh-qr") }
-                        .onFailure { onMessage(it.message ?: "刷新二维码失败") }
-                }, Modifier.weight(1f), ActionTone.RESTART,
-                    enabled = !manager.busy && configuration.injected && napcat.running && account.isNullOrBlank())
-                ManagerActionButton("重启 QQ 窗口", {
-                    runCatching { RuntimeService.command(context, "napcat-restart") }
-                }, Modifier.weight(1f), ActionTone.RESTART, enabled = !manager.busy && configuration.injected && configuration.qqInstalled)
-            }
-            ManagerActionButton(if (directQqBusy) "正在启动 QQ…" else "直接启动 QQ（不注入）", {
-                directQqBusy = true
-                runCatching { RuntimeService.command(context, "napcat-direct-qq") }
-                    .onFailure { onMessage(it.message ?: "直接启动 QQ 失败") }
-                onMessage("已切到桌面 QQ 登录（不注入 NapCat）；直接 QQ 与 NapCat 的 HOME 独立、登录态不共享，切回 NapCat 后仍需在二维码页重新扫码")
-                scope.launch { delay(800); directQqBusy = false }
-            }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL,
-                enabled = !manager.busy && configuration.qqInstalled && !directQqBusy)
-            if (!configuration.injected && configuration.qqInstalled) {
-                ManagerActionButton("重新注入 NapCat 并启动", {
-                    runCatching { RuntimeService.command(context, "napcat-reinject") }
-                }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ManagerActionButton("登录后应用账号", {
-                    runCatching { RuntimeService.command(context, "napcat-after-login") }
-                }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !manager.busy && napcat.running && !account.isNullOrBlank())
-                ManagerActionButton("修复注入/刷新", {
-                    runCatching { RuntimeService.command(context, "napcat-refresh") }
-                }, Modifier.weight(1f), ActionTone.RESTART, enabled = !manager.busy)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ManagerActionButton(if (installingDeb) "正在准备 deb…" else "手动选择 QQ deb", {
-                    pickDeb.launch(arrayOf("application/vnd.debian.binary-package", "application/octet-stream", "*/*"))
-                }, Modifier.weight(1f), ActionTone.NEUTRAL, enabled = !manager.busy && !installingDeb)
-                ManagerActionButton("重装 QQ", { confirmReinstall = true }, Modifier.weight(1f), ActionTone.STOP, enabled = !manager.busy)
-            }
-            ManagerActionButton("重放内置 NapCat 包", {
-                runCatching { RuntimeService.command(context, "napcat-bootstrap") }
-            }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = !manager.busy)
         }
         if (napcat.recentLog.isNotEmpty() || napcat.error != null) {
             ManagerSection("最近 20 行关键日志") {
@@ -1240,11 +1283,16 @@ internal fun QqScreen(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Column(
-                Modifier.weight(0.44f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                Modifier.weight(0.49f).fillMaxHeight().verticalScroll(controlsScroll),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) { controls() }
-            Column(Modifier.weight(0.56f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("QQ / NapCat 日志", style = MaterialTheme.typography.titleSmall)
+            Column(Modifier.weight(0.51f).fillMaxHeight()
+                .background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.large).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    ManagerGlyph(R.drawable.ic_logs)
+                    Text("QQ / NapCat 日志", style = MaterialTheme.typography.titleMedium)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ManagerActionButton("刷新日志", {
                         scope.launch { logs = withContext(Dispatchers.IO) { runCatching { repo.diagnosticTail() }.getOrDefault("") } }
@@ -1273,7 +1321,7 @@ internal fun QqScreen(
         }
     } else {
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.fillMaxSize().verticalScroll(controlsScroll).padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             controls()
@@ -1326,7 +1374,7 @@ private fun PortChip(label: String, ok: Boolean) {
     Surface(shape = RoundedCornerShape(6.dp), color = if (ok) Color(0x14159B71) else MaterialTheme.colorScheme.surfaceContainer) {
         Text("$label · ${if (ok) "监听" else "未监听"}", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             style = MaterialTheme.typography.labelSmall,
-            color = if (ok) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant)
+            color = if (ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -1338,6 +1386,10 @@ internal data class PersonaGroupSection(
     val order: Int,
     val personas: List<CompanionPersona>,
 )
+private data class PersonaDraft(val prompt: String, val dialogs: String) : java.io.Serializable {
+    constructor(persona: CompanionPersona) : this(persona.prompt, persona.beginDialogs.joinToString("\n"))
+}
+
 @Composable
 internal fun PersonaScreen(
     context: Context,
@@ -1350,12 +1402,37 @@ internal fun PersonaScreen(
     val expanded = layout == CompanionWidthClass.EXPANDED
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
+    val listScroll = rememberScrollState()
+    val personaPane = rememberSaveableStateHolder()
     var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
     var previewId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmAction by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedGroup by rememberSaveable { mutableStateOf("all") }
+    // Only changed drafts and the active dialog live here. Both layouts use the same fields.
+    var drafts by rememberSaveable { mutableStateOf(hashMapOf<String, PersonaDraft>()) }
+    var beforeDialog by rememberSaveable { mutableStateOf<PersonaDraft?>(null) }
+    var editError by rememberSaveable { mutableStateOf<String?>(null) }
+    fun updateDraft(id: String, draft: PersonaDraft?) {
+        drafts = HashMap(drafts).apply {
+            if (draft == null) remove(id) else put(id, draft)
+        }
+    }
+    fun clearDraft(id: String) {
+        updateDraft(id, null)
+        personaPane.removeState(id)
+    }
+    fun openEditor(persona: CompanionPersona) {
+        beforeDialog = drafts[persona.id]
+        updateDraft(persona.id, beforeDialog ?: PersonaDraft(persona))
+        editError = null
+        editingId = persona.id
+    }
+    LaunchedEffect(selectedGroup, snapshot.custom.isEmpty(), snapshot.dbReady) {
+        if (selectedGroup == "custom" && snapshot.dbReady && snapshot.custom.isEmpty()) selectedGroup = "all"
+    }
+    val upgradeIds = snapshot.presets.filter { it.upgradeAvailable && it.id !in drafts }.map { it.id }.toSet()
 
     val allPersonas = remember(snapshot.presets, snapshot.custom) { snapshot.presets + snapshot.custom }
     val groupSections = remember(snapshot.presets) {
@@ -1380,16 +1457,61 @@ internal fun PersonaScreen(
             }
         }
     }
-    val visibleGroups = if (selectedGroup == "all" || selectedGroup == "custom") groupSections
-        else groupSections.filter { it.id == selectedGroup }
+    val visibleGroups = when (selectedGroup) {
+        "all" -> groupSections
+        "custom" -> emptyList()
+        else -> groupSections.filter { it.id == selectedGroup }
+    }
     val showCustom = (selectedGroup == "all" || selectedGroup == "custom") && snapshot.custom.isNotEmpty()
+    LaunchedEffect(expanded, selectedGroup, snapshot) {
+        if (expanded) {
+            val choices = buildList {
+                if (selectedGroup != "custom") visibleGroups.forEach { addAll(it.personas) }
+                if (showCustom) addAll(snapshot.custom)
+            }
+            if (allPersonas.isNotEmpty() && choices.none { it.id == selectedId }) {
+                selectedId = (choices.firstOrNull { it.id == snapshot.defaultId } ?: choices.firstOrNull())?.id
+            }
+        }
+    }
 
-    suspend fun runAction(success: String, failurePrefix: String, action: suspend () -> Result<Unit>) {
+    suspend fun runAction(
+        success: String,
+        failurePrefix: String,
+        refreshOnFailure: Boolean = false,
+        action: suspend () -> Result<Unit>,
+    ) {
+        if (busy) return
         busy = true
-        action()
-            .onSuccess { onMessage(success); onRefresh() }
-            .onFailure { onMessage("$failurePrefix：${it.message ?: it.javaClass.simpleName}") }
-        busy = false
+        try {
+            val result = action()
+            val failure = result.exceptionOrNull()
+            if (result.writeCommitted) {
+                onMessage(failure?.message ?: success)
+                onRefresh()
+            } else {
+                val reason = "$failurePrefix：${failure?.message ?: "操作未完成"}"
+                if (editingId != null) editError = reason
+                onMessage(reason)
+                if (refreshOnFailure) onRefresh()
+            }
+        } finally {
+            busy = false
+        }
+    }
+    suspend fun saveDraft(id: String, prompt: String, dialogs: List<String>) {
+        runAction("已保存人格「$id」", "保存失败") {
+            val result = repo.savePersona(id, prompt, dialogs)
+            if (result.writeCommitted) {
+                clearDraft(id)
+                if (editingId == id) {
+                    editingId = null
+                    beforeDialog = null
+                    editError = null
+                }
+            }
+            result
+        }
     }
 
     val statusSection: @Composable () -> Unit = {
@@ -1398,11 +1520,19 @@ internal fun PersonaScreen(
             StatusLine("数据库", if (snapshot.dbReady) "已就绪" else "未初始化", snapshot.dbReady)
             if (!snapshot.dbReady) {
                 Text(snapshot.error ?: "请先完成一键准备并启动一次 AstrBot，全部预置人格会由内置插件写入。",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    style = MaterialTheme.typography.bodySmall, color = if (snapshot.error == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (upgradeIds.isNotEmpty()) {
+                ManagerActionButton("更新内置人格（${upgradeIds.size}）", { confirmAction = "upgrade"; confirmId = null },
+                    Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !busy)
+            }
+            if (snapshot.presets.any { it.upgradeAvailable && it.id in drafts }) {
+                Text("有未保存草稿的人格会跳过更新。", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             ManagerActionButton("刷新人格列表", { scope.launch { onRefresh() } }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL, enabled = !busy)
-            Text("编辑、删除、恢复与设为默认会在 AstrBot 运行时先停止 AstrBot，写入 SQLite 并读回校验后自动重启。",
+            Text("保存变更时，正在运行的 AstrBot 会短暂停止，完成后尝试重启。",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -1413,7 +1543,7 @@ internal fun PersonaScreen(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Column(
-                Modifier.weight(0.38f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                Modifier.weight(0.43f).fillMaxHeight().verticalScroll(listScroll),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 statusSection()
@@ -1444,7 +1574,7 @@ internal fun PersonaScreen(
                 }
             }
             Column(
-                Modifier.weight(0.62f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                Modifier.weight(0.58f).fillMaxHeight().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val selected = allPersonas.firstOrNull { it.id == selectedId }
@@ -1459,24 +1589,30 @@ internal fun PersonaScreen(
                         }
                     }
                 } else {
-                    ExpandedPersonaPanel(
-                        persona = selected,
-                        isDefault = snapshot.defaultId == selected.id,
-                        dbReady = snapshot.dbReady,
-                        busy = busy,
-                        onSave = { prompt, dialogs ->
-                            scope.launch { runAction("已保存人格「${selected.id}」", "保存失败") { repo.savePersona(selected.id, prompt, dialogs) } }
-                        },
-                        onSetDefault = { confirmAction = "default"; confirmId = selected.id },
-                        onRestore = { confirmAction = "restore"; confirmId = selected.id },
-                        onDelete = { confirmAction = "delete"; confirmId = selected.id },
-                    )
+                    personaPane.SaveableStateProvider(selected.id) {
+                        ExpandedPersonaPanel(
+                            persona = selected,
+                            isDefault = snapshot.defaultId == selected.id,
+                            dbReady = snapshot.dbReady,
+                            busy = busy,
+                            draft = drafts[selected.id] ?: PersonaDraft(selected),
+                            onDraftChange = { value ->
+                                updateDraft(selected.id, value.takeUnless { it == PersonaDraft(selected) })
+                            },
+                            onSave = { prompt, dialogs ->
+                                scope.launch { saveDraft(selected.id, prompt, dialogs) }
+                            },
+                            onSetDefault = { confirmAction = "default"; confirmId = selected.id },
+                            onRestore = { confirmAction = "restore"; confirmId = selected.id },
+                            onDelete = { confirmAction = "delete"; confirmId = selected.id },
+                        )
+                    }
                 }
             }
         }
     } else {
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
+            Modifier.fillMaxSize().verticalScroll(listScroll).padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             statusSection()
@@ -1492,7 +1628,7 @@ internal fun PersonaScreen(
                             PersonaCard(
                                 persona = persona, isDefault = snapshot.defaultId == persona.id, dbReady = snapshot.dbReady, busy = busy,
                                 onPreview = { previewId = persona.id },
-                                onEdit = { editingId = persona.id },
+                                onEdit = { openEditor(persona) },
                                 onSetDefault = { confirmAction = "default"; confirmId = persona.id },
                                 onRestore = { confirmAction = "restore"; confirmId = persona.id },
                                 onDelete = { confirmAction = "delete"; confirmId = persona.id },
@@ -1507,7 +1643,7 @@ internal fun PersonaScreen(
                         PersonaCard(
                             persona = persona, isDefault = snapshot.defaultId == persona.id, dbReady = snapshot.dbReady, busy = busy,
                             onPreview = { previewId = persona.id },
-                            onEdit = { editingId = persona.id },
+                            onEdit = { openEditor(persona) },
                             onSetDefault = { confirmAction = "default"; confirmId = persona.id },
                             onRestore = {},
                             onDelete = { confirmAction = "delete"; confirmId = persona.id },
@@ -1519,7 +1655,7 @@ internal fun PersonaScreen(
     }
 
     val previewPersona = allPersonas.firstOrNull { it.id == previewId }
-    if (!expanded && previewPersona != null) {
+    if (previewPersona != null) {
         AlertDialog(
             modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
             onDismissRequest = { previewId = null },
@@ -1530,6 +1666,7 @@ internal fun PersonaScreen(
                         Text(listOf(previewPersona.category, previewPersona.summary).filter { it.isNotBlank() }.joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    PersonaSamples(previewPersona)
                     if (previewPersona.beginDialogs.isNotEmpty()) {
                         Text("开场白：", style = MaterialTheme.typography.titleSmall)
                         Text(previewPersona.beginDialogs.joinToString("\n"), style = MaterialTheme.typography.bodySmall)
@@ -1542,16 +1679,52 @@ internal fun PersonaScreen(
             confirmButton = { TouchTextButton(onClick = { previewId = null }) { Text("关闭") } },
         )
     }
-    val editingPersona = allPersonas.firstOrNull { it.id == editingId }
-    if (!expanded && editingPersona != null) {
+    editingId?.let { id ->
+        // Keep the text available to copy even if a refresh removes the database row.
+        val draft = drafts[id] ?: return@let
         PersonaEditDialog(
-            persona = editingPersona, busy = busy, onDismiss = { if (!busy) editingId = null },
-            onSave = { prompt, dialogs ->
-                scope.launch {
+            id = id, draft = draft, busy = busy, error = editError,
+            onChange = { updateDraft(id, it); editError = null },
+            onDismiss = {
+                if (!busy) {
+                    updateDraft(id, beforeDialog)
                     editingId = null
-                    runAction("已保存人格「${editingPersona.id}」", "保存失败") { repo.savePersona(editingPersona.id, prompt, dialogs) }
+                    beforeDialog = null
+                    editError = null
                 }
             },
+            onSave = { prompt, dialogs ->
+                scope.launch { saveDraft(id, prompt, dialogs) }
+            },
+        )
+    }
+    if (confirmAction == "upgrade" && upgradeIds.isNotEmpty()) {
+        AlertDialog(
+            modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
+            onDismissRequest = { confirmAction = null },
+            title = { Text("更新 ${upgradeIds.size} 个内置人格？") },
+            text = {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("仅更新仍使用旧版原文的提示词和开场白。跳过已修改、已删除和有未保存草稿的人格。默认选择、工具和技能保持不变。")
+                    Text(upgradeIds.joinToString("、"), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("如果 AstrBot 正在运行，更新时会短暂停止并尝试重启。")
+                }
+            },
+            confirmButton = {
+                TouchTextButton(onClick = {
+                    confirmAction = null
+                    scope.launch {
+                        runAction("已检查并更新内置人格", "更新失败") {
+                            repo.upgradePresets(upgradeIds).also { result ->
+                                if (result.writeCommitted) upgradeIds.forEach { personaPane.removeState(it) }
+                            }
+                        }
+                    }
+                }, enabled = !busy) { Text("确认更新") }
+            },
+            dismissButton = { TouchTextButton(onClick = { confirmAction = null }) { Text("取消") } },
         )
     }
     val confirmPersona = allPersonas.firstOrNull { it.id == confirmId }
@@ -1573,10 +1746,19 @@ internal fun PersonaScreen(
                     confirmId = null
                     scope.launch {
                         when (action) {
-                            "default" -> runAction("已设为默认「${confirmPersona.id}」", "设置默认失败") { repo.setDefault(confirmPersona.id) }
-                            "restore" -> runAction("已恢复「${confirmPersona.id}」", "恢复失败") { repo.restoreDefault(confirmPersona.id) }
+                            "default" -> runAction("已设为默认「${confirmPersona.id}」", "设置默认失败", refreshOnFailure = true) {
+                                repo.setDefault(confirmPersona.id)
+                            }
+                            "restore" -> runAction("已恢复「${confirmPersona.id}」", "恢复失败") {
+                                repo.restoreDefault(confirmPersona.id).also { if (it.writeCommitted) clearDraft(confirmPersona.id) }
+                            }
                             else -> runAction("已删除「${confirmPersona.id}」", "删除失败") {
-                                repo.deletePersona(confirmPersona.id).onSuccess { if (selectedId == confirmPersona.id) selectedId = null }
+                                repo.deletePersona(confirmPersona.id).also { result ->
+                                    if (result.writeCommitted) {
+                                        clearDraft(confirmPersona.id)
+                                        if (selectedId == confirmPersona.id) selectedId = null
+                                    }
+                                }
                             }
                         }
                     }
@@ -1598,8 +1780,12 @@ private fun PersonaListRow(persona: CompanionPersona, isDefault: Boolean, select
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(persona.displayName, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 if (isDefault) Text("默认", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                Text(if (persona.inDb) " · 已入库" else " · 未入库", style = MaterialTheme.typography.labelSmall,
-                    color = if (persona.inDb) Color(0xFF159B71) else MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(when {
+                    persona.upgradeAvailable -> " · 可更新"
+                    persona.inDb -> " · 已入库"
+                    else -> " · 未入库"
+                }, style = MaterialTheme.typography.labelSmall,
+                    color = if (persona.inDb) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(persona.summaryOrFallback,
                 style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -1614,19 +1800,48 @@ private fun PersonaListRow(persona: CompanionPersona, isDefault: Boolean, select
 }
 
 @Composable
+private fun PersonaSamples(persona: CompanionPersona) {
+    val example = persona.examples.lastOrNull() ?: return
+    var more by rememberSaveable(persona.id) { mutableStateOf(false) }
+    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(if (persona.upgradeAvailable) "新版预设示例 · 待更新" else "内置风格示例",
+                style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            Text("你  ·  " + example.first, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(example.second, style = MaterialTheme.typography.bodyMedium)
+            if (more) {
+                if (persona.scenes.isNotEmpty()) {
+                    Text(persona.scenes.joinToString("  /  "), style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary)
+                }
+                persona.examples.dropLast(1).forEach { pair ->
+                    Text("你  ·  " + pair.first, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(pair.second, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            if (persona.examples.size > 1) {
+                TouchTextButton(onClick = { more = !more }) { Text(if (more) "收起对话" else "查看连续对话") }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ExpandedPersonaPanel(
     persona: CompanionPersona,
     isDefault: Boolean,
     dbReady: Boolean,
     busy: Boolean,
+    draft: PersonaDraft,
+    onDraftChange: (PersonaDraft) -> Unit,
     onSave: (String, List<String>) -> Unit,
     onSetDefault: () -> Unit,
     onRestore: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val fieldKey = persona.id + "|" + persona.prompt + "|" + persona.beginDialogs.joinToString("\u0001")
-    var prompt by rememberSaveable(fieldKey) { mutableStateOf(persona.prompt) }
-    var dialogs by rememberSaveable(fieldKey) { mutableStateOf(persona.beginDialogs.joinToString("\n")) }
+    val (prompt, dialogs) = draft
     val editable = dbReady && persona.inDb && !busy
     ManagerSection("人格详情 · ${persona.id}") {
         StatusLine("默认状态", if (isDefault) "当前默认" else "非默认", isDefault)
@@ -1635,16 +1850,18 @@ private fun ExpandedPersonaPanel(
             Text("数据库尚未初始化：请先完成一键准备并启动一次 AstrBot。", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error)
         }
+        PersonaSamples(persona)
         OutlinedTextField(
             value = prompt,
-            onValueChange = { prompt = it },
+            onValueChange = { onDraftChange(draft.copy(prompt = it)) },
             label = { Text("系统提示词（system_prompt）") },
             enabled = editable,
+            maxLines = 9,
             modifier = Modifier.fillMaxWidth().heightIn(min = 180.dp),
         )
         OutlinedTextField(
             value = dialogs,
-            onValueChange = { dialogs = it },
+            onValueChange = { onDraftChange(draft.copy(dialogs = it)) },
             label = { Text("开场白（每行一条，可留空）") },
             enabled = editable,
             modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp),
@@ -1685,7 +1902,8 @@ private fun PersonaCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(persona.displayName, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 if (isDefault) Text("默认", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                if (persona.inDb) Text(" · 已入库", style = MaterialTheme.typography.labelSmall, color = Color(0xFF159B71))
+                if (persona.upgradeAvailable) Text(" · 可更新", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                else if (persona.inDb) Text(" · 已入库", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
                 else Text(" · 未入库", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(persona.summaryOrFallback,
@@ -1715,22 +1933,28 @@ private fun PersonaCard(
 
 @Composable
 private fun PersonaEditDialog(
-    persona: CompanionPersona,
+    id: String,
+    draft: PersonaDraft,
     busy: Boolean,
+    error: String?,
+    onChange: (PersonaDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: (String, List<String>) -> Unit,
 ) {
-    var prompt by rememberSaveable(persona.id) { mutableStateOf(persona.prompt) }
-    var dialogs by rememberSaveable(persona.id) { mutableStateOf(persona.beginDialogs.joinToString("\n")) }
+    val (prompt, dialogs) = draft
     AlertDialog(
         modifier = Modifier.widthIn(max = CompanionDialogMaxWidth),
         onDismissRequest = onDismiss,
-        title = { Text("编辑人格 · ${persona.id}") },
+        title = { Text("编辑人格 · $id") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(prompt, { prompt = it }, label = { Text("系统提示词（system_prompt）") },
+                if (error != null) {
+                    Text("$error。草稿已保留，可复制内容或重试。", color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                OutlinedTextField(prompt, { onChange(draft.copy(prompt = it)) }, readOnly = busy, label = { Text("系统提示词（system_prompt）") },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 260.dp))
-                OutlinedTextField(dialogs, { dialogs = it }, label = { Text("开场白（每行一条，可留空）") },
+                OutlinedTextField(dialogs, { onChange(draft.copy(dialogs = it)) }, readOnly = busy, label = { Text("开场白（每行一条，可留空）") },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 80.dp))
             }
         },
@@ -1870,7 +2094,7 @@ private fun PermissionCard(
     ManagerSection(title) {
         Text(if (statusText != null) statusText else if (granted) "已授权" else "未授权",
             style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium,
-            color = if (granted) Color(0xFF159B71) else MaterialTheme.colorScheme.error)
+            color = if (granted) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error)
         Text("为什么需要：$why", style = MaterialTheme.typography.bodySmall)
         Text("拒绝后的降级：$degrade", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         ManagerActionButton(actionLabel, onAction, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
@@ -1893,23 +2117,24 @@ internal fun SettingsScreen(
     onTakeover: () -> Unit,
     onMessage: (String) -> Unit,
 ) {
-    val expanded = layout == CompanionWidthClass.EXPANDED
+    val expanded = LocalStarWindow.current.splitSettings
     val notificationOk = permissionNotifications(context)
     val batteryOk = permissionBatteryExempt(context)
-    if (expanded) {
-        val active = section ?: "通用"
-        Row(
-            Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Column(
-                Modifier.weight(0.36f).fillMaxHeight().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+    val active = section ?: if (expanded) "通用" else null
+    val menuScroll = rememberScrollState()
+    Row(Modifier.fillMaxSize().padding(start = if (expanded) 20.dp else 0.dp)) {
+        if (expanded || active == null) {
+            val menu = if (expanded) Modifier.width(minOf(352.dp, (LocalStarWindow.current.contentWidth - 20.dp) * .37f)) else Modifier.fillMaxWidth()
+            Column(menu.fillMaxHeight().verticalScroll(menuScroll)
+                .padding(horizontal = if (expanded) 0.dp else 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SettingsMenuList(active, provider, persona, updateState, notificationOk, batteryOk, onSection, onNavigate)
-                ManagerActionButton("返回首页", { onNavigate(CompanionScreen.HOME) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
+                if (!LocalStarWindow.current.tablet) ManagerActionButton("返回首页",
+                    { onNavigate(CompanionScreen.HOME) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
             }
-            Box(Modifier.weight(0.64f).fillMaxHeight()) {
+        }
+        if (active != null) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
                 when (active) {
                     "通用" -> GeneralSettings(context)
                     "运行" -> RuntimeSettings(context, manager, onMessage)
@@ -1917,30 +2142,10 @@ internal fun SettingsScreen(
                     "AI安全" -> AiSecuritySettings(context, onMessage)
                     "数据" -> DataSettings(context, manager, onMessage)
                     "关于/许可证" -> AboutSettings(context)
-                    else -> ManagerSection("设置") { Text("请选择左侧设置分组。") }
+                    else -> ManagerSection("设置") { Text("请选择设置分组。") }
                 }
             }
         }
-        return
-    }
-    if (section != null) {
-        when (section) {
-            "通用" -> GeneralSettings(context)
-            "运行" -> RuntimeSettings(context, manager, onMessage)
-            "账号保护" -> AccountProtectionSettings(context, onMessage)
-            "AI安全" -> AiSecuritySettings(context, onMessage)
-            "数据" -> DataSettings(context, manager, onMessage)
-            "关于/许可证" -> AboutSettings(context)
-            else -> Unit
-        }
-        return
-    }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        SettingsMenuList(null, provider, persona, updateState, notificationOk, batteryOk, onSection, onNavigate)
-        ManagerActionButton("返回首页", { onNavigate(CompanionScreen.HOME) }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
     }
 }
 
@@ -1955,40 +2160,39 @@ private fun SettingsMenuList(
     onSection: (String?) -> Unit,
     onNavigate: (CompanionScreen) -> Unit,
 ) {
-    ManagerSection("设置", padded = false) {
+    ManagerSection("应用与运行", padded = false) {
         SettingsMenuRow("通用", R.drawable.ic_settings, "语言与基础偏好", active) { onSection("通用") }
         SettingsMenuRow("运行", R.drawable.ic_restart, "运行环境、AstrBot 启停、修复与版本", active) { onSection("运行") }
-        SettingsMenuRow("AI", R.drawable.ic_ai, "已配置 ${provider.sources.count { it.id in provider.keyConfigured }} 个来源密钥 · 已启用 ${provider.models.count { it.enable }} 个模型", active) {
-            onNavigate(CompanionScreen.AI)
-        }
-        SettingsMenuRow("QQ", R.drawable.platform_qq, "QQ 接管、扫码、日志与自动好友", active) { onNavigate(CompanionScreen.QQ) }
-        SettingsMenuRow("人格", R.drawable.ic_persona, "默认：${persona.defaultId ?: "可爱"} · 预置 ${persona.presets.size.ifZero(22)} 个", active) {
-            onNavigate(CompanionScreen.PERSONA)
-        }
-        SettingsMenuRow("好友私聊设置", R.drawable.ic_chat_private, "好友会话：搜索、备注、回复开关、人格、模型与独立记忆", active) {
-            onNavigate(CompanionScreen.CHAT_SETTINGS_PRIVATE)
-        }
-        SettingsMenuRow("群聊设置", R.drawable.ic_tasks, "群会话：搜索、备注、智能参与、每小时上限、冷却、人格、模型与独立记忆", active) {
-            onNavigate(CompanionScreen.CHAT_SETTINGS_GROUP)
-        }
-        SettingsMenuRow("账号保护", R.drawable.ic_ai, "默认保守 · 限频、群聊/私聊、内容过滤、夜间与异常保护", active) { onSection("账号保护") }
-        SettingsMenuRow("AI安全", R.drawable.ic_ai, "AI 思考强度（默认高）与默认拒绝安全策略", active) { onSection("AI安全") }
         SettingsMenuRow("权限", R.drawable.ic_notification,
             "通知${if (notificationOk) "已授权" else "未授权"} · 电池优化${if (batteryOk) "已忽略" else "未忽略"}", active) {
             onNavigate(CompanionScreen.PERMISSIONS)
         }
-        SettingsMenuRow(
-            if (updateState.hasUpdate) "● 检查更新 · 发现新版本" else "检查更新",
-            R.drawable.ic_update,
-            buildString {
-                append("当前 v${BuildConfig.VERSION_NAME}（${BuildConfig.VERSION_CODE}）")
-                if (updateState.hasUpdate) append(" · 新版本 ${versionLabel(updateState.result?.latestVersion)}，点击查看/打开发布页")
-                else if (updateState.lastCheckedAtMillis > 0L) append(" · 上次检查 ${formatUpdateTime(updateState.lastCheckedAtMillis)}")
-                append(" · 每天自动检查默认开启")
-            },
-            active,
-        ) { onNavigate(CompanionScreen.UPDATE) }
-        SettingsMenuRow("数据", R.drawable.ic_backup, "导出/导入备份、清理日志与缓存", active) { onSection("数据") }
+        SettingsMenuRow("数据", R.drawable.ic_backup, "原版迁移、导出/导入备份、清理日志与缓存", active, divider = false) { onSection("数据") }
+    }
+    ManagerSection("机器人", padded = false) {
+        SettingsMenuRow("AI", R.drawable.ic_ai, "已配置 ${provider.sources.count { it.id in provider.keyConfigured }} 个来源密钥 · 已启用 ${provider.models.count { it.enable }} 个模型", active) {
+            onNavigate(CompanionScreen.AI)
+        }
+        SettingsMenuRow("QQ", R.drawable.platform_qq, "QQ 接管、扫码、日志与自动好友", active) { onNavigate(CompanionScreen.QQ) }
+        SettingsMenuRow("人格", R.drawable.ic_persona, "默认：${persona.defaultId ?: "可爱"} · 预置 ${persona.presets.size} 个", active) {
+            onNavigate(CompanionScreen.PERSONA)
+        }
+        SettingsMenuRow("好友私聊设置", R.drawable.ic_chat_private, "回复开关、模型与独立记忆", active) {
+            onNavigate(CompanionScreen.CHAT_SETTINGS_PRIVATE)
+        }
+        SettingsMenuRow("群聊设置", R.drawable.ic_tasks, "智能参与、频率与独立记忆", active, divider = false) {
+            onNavigate(CompanionScreen.CHAT_SETTINGS_GROUP)
+        }
+    }
+    ManagerSection("安全与保护", padded = false) {
+        SettingsMenuRow("账号保护", R.drawable.ic_ai, "默认保守 · 限频、群聊/私聊、内容过滤、夜间与异常保护", active) { onSection("账号保护") }
+        SettingsMenuRow("AI安全", R.drawable.ic_ai, "AI 思考强度（默认高）与默认拒绝安全策略", active, divider = false) { onSection("AI安全") }
+    }
+    ManagerSection("版本信息", padded = false) {
+        SettingsMenuRow("检查更新", R.drawable.ic_update,
+            if (updateState.hasUpdate) "原版有新版本可查看" else "当前 v${BuildConfig.VERSION_NAME}", active) {
+            onNavigate(CompanionScreen.UPDATE)
+        }
         SettingsMenuRow("关于/许可证", R.drawable.ic_document, "伴星版本、MIT/LICENSE 与第三方声明", active, divider = false) { onSection("关于/许可证") }
     }
 }
@@ -2044,6 +2248,18 @@ private fun RuntimeSettings(
 ) {
     val scope = rememberCoroutineScope()
     val astrbot = manager.services[ServiceId.ASTRBOT]
+    var storageAdvice by remember { mutableStateOf<RuntimeStorageAdvice?>(null) }
+    fun dispatch(operation: String, serviceId: ServiceId? = null) {
+        val advice = RuntimeStorageAdvice.beforeOperation(context, operation)
+        if (advice?.shouldWarn == true) {
+            storageAdvice = advice
+            return
+        }
+        runCatching {
+            if (serviceId == null) RuntimeService.command(context, operation)
+            else RuntimeService.command(context, operation, serviceId)
+        }.onFailure { onMessage(it.message ?: "运行指令发送失败") }
+    }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -2065,18 +2281,18 @@ private fun RuntimeSettings(
                 Text(manager.phase, style = MaterialTheme.typography.bodySmall)
             }
             ManagerActionButton("一键准备 / 初始化运行环境", {
-                runCatching { RuntimeService.command(context, "initialize") }
+                dispatch("initialize")
             }, Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 ManagerActionButton("启动 AstrBot", {
-                    runCatching { RuntimeService.command(context, "start", ServiceId.ASTRBOT) }
+                    dispatch("start", ServiceId.ASTRBOT)
                 }, Modifier.weight(1f), ActionTone.START, enabled = !manager.busy && manager.componentsReady)
                 ManagerActionButton("停止 AstrBot", {
-                    runCatching { RuntimeService.command(context, "stop", ServiceId.ASTRBOT) }
+                    dispatch("stop", ServiceId.ASTRBOT)
                 }, Modifier.weight(1f), ActionTone.STOP, enabled = !manager.busy)
             }
             ManagerActionButton("修复环境", {
-                runCatching { RuntimeService.command(context, "repair-environment") }
+                dispatch("repair-environment")
                 onMessage("已提交环境修复")
             }, Modifier.fillMaxWidth(), ActionTone.RESTART, enabled = !manager.busy)
         }
@@ -2086,6 +2302,13 @@ private fun RuntimeSettings(
             StatusLine("AstrBot 反向 WS", "127.0.0.1:6199", null)
             StatusLine("noVNC 桌面 / 二维码", "127.0.0.1:6081", null)
         }
+    }
+    storageAdvice?.let { advice ->
+        RuntimeStorageDialog(advice, onContinue = {
+            storageAdvice = null
+            runCatching { RuntimeService.command(context, "initialize") }
+                .onFailure { onMessage(it.message ?: "运行指令发送失败") }
+        }, onDismiss = { storageAdvice = null })
     }
 }
 
@@ -2123,8 +2346,17 @@ private fun DataSettings(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        ManagerSection("从原版迁移") {
+            Text("如果你之前安装过旧版“伴星”，请先在旧版导出便携备份，再在这里选择 ZIP。由于 Android 的签名和包名限制，新版不能直接覆盖旧版安装，但可以安全迁移 AstrBot 与 QQ 数据。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ManagerActionButton("选择原版备份并校验", { importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy,
+                description = "选择旧版伴星导出的备份文件并校验内容")
+        }
         ManagerSection("存储与备份") {
             StatusLine("可用空间", free?.let { android.text.format.Formatter.formatShortFileSize(context, it) } ?: "未知", null)
+            val snapshots = MutationSafety.snapshotCount(context)
+            StatusLine("配置自动快照", if (snapshots == 0) "暂无" else "已保留 $snapshots 份", snapshots > 0)
             StatusLine("便携备份状态", if (manager.portableImport != null) "已校验，待确认应用" else "未选择导入包", null)
             ManagerActionButton("导出备份（AstrBot + QQ）", { exportLauncher.launch("companion-backup.zip") },
                 Modifier.fillMaxWidth(), ActionTone.PRIMARY, enabled = !manager.busy)
@@ -2226,6 +2458,36 @@ private fun AboutSettings(context: Context) {
 internal fun UpdateScreen(context: Context, repo: CompanionUpdateRepository, onMessage: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val state by CompanionUpdateRuntime.state.collectAsStateWithLifecycle()
+    if (BuildConfig.APPLICATION_ID != CompanionApkUpdater.EXPECTED_PACKAGE) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            ManagerSection(context.getString(R.string.app_name)) {
+                StatusLine("当前版本", "v${BuildConfig.VERSION_NAME}")
+                Text("此版本独立安装。下方显示原版发布信息，原版安装包无法覆盖当前版本。",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("每天检查原版更新", Modifier.weight(1f))
+                    Switch(checked = state.autoCheckEnabled,
+                        onCheckedChange = { CompanionUpdateRuntime.setAutoCheckEnabled(context, it) })
+                }
+                ManagerActionButton(if (state.checking) "检查中…" else "检查原版更新", {
+                    scope.launch { onMessage(CompanionUpdateRuntime.manualCheck(context).message) }
+                }, Modifier.fillMaxWidth(), enabled = !state.checking)
+                ManagerActionButton("查看 GitHub 发布页", {
+                    if (!CompanionUpdateRuntime.openReleasePage(context, state.result?.releaseUrl)) onMessage("无法打开浏览器")
+                }, Modifier.fillMaxWidth(), ActionTone.NEUTRAL)
+            }
+            state.result?.let { release ->
+                ManagerSection("原版发布信息") {
+                    release.latestVersion?.let { StatusLine("最新版本", versionLabel(it)) }
+                    StatusLine("上次检查", formatUpdateTime(state.lastCheckedAtMillis))
+                    if (release.state == "error") Text(release.message, color = MaterialTheme.colorScheme.error)
+                    release.notes?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                }
+            }
+        }
+        return
+    }
     val apkState by CompanionApkUpdater.state.collectAsStateWithLifecycle()
     var accelerationEnabled by remember { mutableStateOf(CompanionApkUpdater.accelerationEnabled(context)) }
     var notificationsGranted by remember { mutableStateOf(permissionNotifications(context)) }

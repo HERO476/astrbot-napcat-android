@@ -48,7 +48,7 @@ android {
     namespace = "io.astrbot.android"
     compileSdk = 35
     defaultConfig {
-        applicationId = "io.github.hero476.astrbot"
+        applicationId = "io.github.hero476.astrbot.uiedition"
         minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode
@@ -70,25 +70,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    // Companion 1.0.0 uses the same Phase 0.3 temporary certificate (540fd117…d171d) for release.
-    val companionKeystore = rootProject.file("keystore/phase0.3-release.keystore")
-    require(companionKeystore.isFile) { "Missing companion signing keystore" }
-    signingConfigs.create("companion") {
-        storeFile = companionKeystore
-        storeType = "PKCS12"
-        storePassword = "android"
-        keyAlias = "astrbot-phase0"
-        keyPassword = "android"
-        enableV1Signing = false
-        enableV2Signing = true
-        enableV3Signing = true
-    }
     buildTypes {
-        getByName("debug") {
-            signingConfig = signingConfigs.getByName("companion")
-        }
         getByName("release") {
-            signingConfig = signingConfigs.getByName("companion")
+            // The UI edition is signed separately with a local test certificate.
             isDebuggable = false
             isMinifyEnabled = false
         }
@@ -251,4 +235,18 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+}
+
+android.testOptions.unitTests.isIncludeAndroidResources = true
+dependencies {
+    testImplementation("org.robolectric:robolectric:4.14.1")
+}
+tasks.withType<Test>().configureEach {
+    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    maxHeapSize = "2g"
+}
+tasks.withType<Test>().configureEach {
+    if (rootProject.file("../tools/robo").exists()) {
+        systemProperty("robolectric.dependency.dir", rootProject.file("../tools/robo").absolutePath)
+    }
 }

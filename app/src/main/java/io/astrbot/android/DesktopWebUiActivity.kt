@@ -46,13 +46,13 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private var pendingBrowserState: Bundle? = null
     private lateinit var scale: BrowserScale
     private lateinit var progress: ProgressBar
-    private lateinit var recovery: LinearLayout
+    private lateinit var recovery: ScrollView
     private lateinit var message: TextView
     private lateinit var retry: Button
     private lateinit var logsButton: Button
     private lateinit var exportButton: Button
     private lateinit var recoveryLogs: TextView
-    private lateinit var qrPanel: LinearLayout
+    private lateinit var qrPanel: QrLoginPanel
     private lateinit var qrImage: ImageView
     private lateinit var qrStatus: TextView
     private lateinit var qrLogs: TextView
@@ -63,7 +63,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
     private lateinit var qrToggleButton: Button
     private lateinit var toolbarToggle: TextView
     private lateinit var statusText: TextView
-    private lateinit var successCard: LinearLayout
+    private lateinit var successCard: ScrollView
     private lateinit var successDetail: TextView
     private var qrImageStamp: Long = -1L
     private var preferDesktopView = false
@@ -115,10 +115,11 @@ class DesktopWebUiActivity : LocalizedActivity() {
         icon(AppText.get(R.string.ui_back), R.drawable.ic_back) { onBackPressedDispatcher.onBackPressed() }
         val heading = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         heading.addView(TextView(this).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
             text = AppText.get(R.string.desktop_name); textSize = 16f; setTextColor(foreground)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
-        statusText = TextView(this).apply { text = endpoint.origin; textSize = 11f; setTextColor(foreground) }
+        statusText = TextView(this).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; text = endpoint.origin; textSize = 11f; setTextColor(foreground) }
         heading.addView(statusText)
         toolbar.addView(heading, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         toolbarToggle = TextView(this).apply {
@@ -172,90 +173,65 @@ class DesktopWebUiActivity : LocalizedActivity() {
         layout.addView(progress, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)))
         webContainer = FrameLayout(this)
         val content = webContainer
-        recovery = LinearLayout(this).apply {
+        fun scrollable(body: LinearLayout) = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(background)
+            addView(body, FrameLayout.LayoutParams(-1, -2))
+        }
+        val recoveryBody = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER
             setPadding(dp(24), dp(24), dp(24), dp(24)); setBackgroundColor(background)
         }
         message = TextView(this).apply { setTextColor(foreground); gravity = android.view.Gravity.CENTER; textSize = 15f }
-        recovery.addView(message, LinearLayout.LayoutParams(-1, -2))
+        recoveryBody.addView(message, LinearLayout.LayoutParams(-1, -2))
         recoveryLogs = TextView(this).apply {
             setTextColor(foreground); textSize = 11f; typeface = android.graphics.Typeface.MONOSPACE
             setPadding(0, dp(10), 0, dp(10)); maxLines = 20
         }
-        recovery.addView(recoveryLogs, LinearLayout.LayoutParams(-1, -2))
+        recoveryBody.addView(recoveryLogs, LinearLayout.LayoutParams(-1, -2))
         retry = Button(this).apply {
             setOnClickListener { retryAction() }
         }
-        recovery.addView(retry, LinearLayout.LayoutParams(-2, -2))
+        recoveryBody.addView(retry, LinearLayout.LayoutParams(-2, -2))
         logsButton = Button(this).apply {
             text = "查看诊断日志"
             setOnClickListener { showDiagnostics() }
         }
-        recovery.addView(logsButton, LinearLayout.LayoutParams(-2, -2))
+        recoveryBody.addView(logsButton, LinearLayout.LayoutParams(-2, -2))
         exportButton = Button(this).apply {
             text = "导出诊断日志"
             setOnClickListener { exportDiagnostics() }
         }
-        recovery.addView(exportButton, LinearLayout.LayoutParams(-2, -2))
+        recoveryBody.addView(exportButton, LinearLayout.LayoutParams(-2, -2))
         directQqButton = Button(this).apply {
             text = "直接启动 QQ（不注入）"
             visibility = View.GONE
             setOnClickListener { startDirectQq() }
         }
-        recovery.addView(directQqButton, LinearLayout.LayoutParams(-2, -2))
+        recoveryBody.addView(directQqButton, LinearLayout.LayoutParams(-2, -2))
         qrToggleButton = Button(this).apply {
             text = "查看二维码"
             visibility = View.GONE
             setOnClickListener { preferDesktopView = false; updateRecovery() }
         }
-        recovery.addView(qrToggleButton, LinearLayout.LayoutParams(-2, -2))
-        // Headless NapCat.Shell writes its login QR to cache/qrcode.png; show it directly on this page.
-        qrPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER
-            setPadding(dp(20), dp(20), dp(20), dp(20)); setBackgroundColor(background)
-        }
-        qrPanel.addView(TextView(this).apply {
-            text = "QQ 登录二维码"; textSize = 18f; setTextColor(foreground); gravity = android.view.Gravity.CENTER
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }, LinearLayout.LayoutParams(-1, -2))
-        qrImage = ImageView(this).apply {
-            adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(android.graphics.Color.WHITE); setPadding(dp(12), dp(12), dp(12), dp(12))
-        }
-        qrPanel.addView(qrImage, LinearLayout.LayoutParams(dp(260), dp(260)).apply { topMargin = dp(12) })
-        qrStatus = TextView(this).apply {
-            setTextColor(foreground); gravity = android.view.Gravity.CENTER; textSize = 13f; setPadding(0, dp(10), 0, dp(6))
-        }
-        qrPanel.addView(qrStatus, LinearLayout.LayoutParams(-1, -2))
-        qrLogs = TextView(this).apply {
-            setTextColor(foreground); textSize = 11f; typeface = android.graphics.Typeface.MONOSPACE; maxLines = 20
-        }
-        qrPanel.addView(qrLogs, LinearLayout.LayoutParams(-1, -2))
-        val qrButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER }
-        qrRefreshButton = Button(this).apply {
-            text = "刷新二维码"
-            setOnClickListener { regenerateQr() }
-        }
-        qrButtons.addView(qrRefreshButton, LinearLayout.LayoutParams(-2, -2))
-        qrDirectQqButton = Button(this).apply {
-            text = "改用桌面 QQ"
-            setOnClickListener { startDirectQq() }
-        }
-        qrButtons.addView(qrDirectQqButton, LinearLayout.LayoutParams(-2, -2))
-        qrViewDesktopButton = Button(this).apply {
-            text = "查看桌面"
+        recoveryBody.addView(qrToggleButton, LinearLayout.LayoutParams(-2, -2))
+        recovery = scrollable(recoveryBody)
+        qrPanel = QrLoginPanel(this, foreground, background).apply { visibility = View.GONE }
+        qrImage = qrPanel.image
+        qrStatus = qrPanel.status
+        qrLogs = qrPanel.logs
+        qrRefreshButton = qrPanel.refresh.apply { setOnClickListener { regenerateQr() } }
+        qrDirectQqButton = qrPanel.direct.apply { setOnClickListener { startDirectQq() } }
+        qrViewDesktopButton = qrPanel.desktop.apply {
             setOnClickListener { preferDesktopView = true; updateRecovery() }
         }
-        qrButtons.addView(qrViewDesktopButton, LinearLayout.LayoutParams(-2, -2))
-        qrPanel.addView(qrButtons, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
-        qrPanel.visibility = View.GONE
         content.addView(qrPanel, FrameLayout.LayoutParams(-1, -1))
         content.addView(recovery, FrameLayout.LayoutParams(-1, -1))
-        successCard = LinearLayout(this).apply {
+        val successCardBody = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = android.view.Gravity.CENTER
             setPadding(dp(24), dp(24), dp(24), dp(24)); setBackgroundColor(background)
         }
-        successCard.addView(TextView(this).apply {
+        successCardBody.addView(TextView(this).apply {
             text = "QQ 已登录"; textSize = 20f; setTextColor(foreground); gravity = android.view.Gravity.CENTER
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }, LinearLayout.LayoutParams(-1, -2))
@@ -264,7 +240,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
             textSize = 14f; setTextColor(foreground); gravity = android.view.Gravity.CENTER
             setPadding(0, dp(12), 0, dp(12))
         }
-        successCard.addView(successDetail, LinearLayout.LayoutParams(-1, -2))
+        successCardBody.addView(successDetail, LinearLayout.LayoutParams(-1, -2))
         val successButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER }
         successButtons.addView(Button(this).apply {
             text = "返回"
@@ -274,7 +250,8 @@ class DesktopWebUiActivity : LocalizedActivity() {
             text = "查看桌面"
             setOnClickListener { preferDesktopView = true; updateRecovery() }
         }, LinearLayout.LayoutParams(-2, -2))
-        successCard.addView(successButtons, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+        successCardBody.addView(successButtons, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) })
+        successCard = scrollable(successCardBody)
         successCard.visibility = View.GONE
         content.addView(successCard, FrameLayout.LayoutParams(-1, -1))
         layout.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -724,7 +701,7 @@ class DesktopWebUiActivity : LocalizedActivity() {
                         "检测到已保存的登录态，正在尝试自动恢复；若 QQ 侧会话已过期或长时间仍需扫码，请点击「重新生成二维码」重新登录。"
                 } else {
                     "NapCat.Shell 为无窗口模式：Ubuntu 桌面不会出现 QQ 登录窗口，二维码只在本页显示。\n" +
-                        "未检测到已保存的登录态，需要重新扫码登录；请用手机 QQ 扫描上方二维码并确认。"
+                        "未检测到已保存的登录态，需要重新扫码登录；请用手机 QQ 扫描本页二维码并确认。"
                 }
             }
         }

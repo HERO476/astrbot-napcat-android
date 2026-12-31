@@ -1,19 +1,18 @@
 <div align="center">
-  <img src="./docs/images/logo.png" alt="伴星" width="120" />
-  <h1>伴星</h1>
+  <img src="./docs/images/logo.png" alt="AstrBot for Android" width="120" />
+  <h1>AstrBot for Android</h1>
   <p><strong>简体中文</strong> | <a href="./docs/README.en.md">English</a></p>
-  <p><strong>在 Android 手机 / 平板上免 Root 运行 AstrBot + NapCat + Linux QQ，用真实 QQ 小号做 AI 好友机器人。</strong></p>
-  <p>单个 APK · 一键部署 · 本地运行 · 不依赖电脑</p>
+  <p><strong>在 Android 手机上运行 AstrBot，连接你的消息平台。</strong></p>
+  <p>一个 APK · 本地运行 · 原生管理 · 内置 WebUI</p>
   <p>
     <img src="https://img.shields.io/badge/Kotlin-2.1.20-7F52FF?style=for-the-badge&amp;logo=kotlin&amp;logoColor=white" alt="Kotlin" />
     <img src="https://img.shields.io/badge/Jetpack_Compose-Native_UI-4285F4?style=for-the-badge&amp;logo=jetpackcompose&amp;logoColor=white" alt="Jetpack Compose" />
-    <img src="https://img.shields.io/badge/PRoot-No_Root-E95420?style=for-the-badge&amp;logo=ubuntu&amp;logoColor=white" alt="PRoot · 免 Root" />
+    <img src="https://img.shields.io/badge/Ubuntu-PRoot-E95420?style=for-the-badge&amp;logo=ubuntu&amp;logoColor=white" alt="PRoot Ubuntu" />
   </p>
   <p>
     <a href="https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.36"><img src="https://img.shields.io/badge/Version-1.0.36-3867FF?style=flat-square" alt="Version 1.0.36" /></a>
     <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&amp;logo=android&amp;logoColor=white" alt="Android 8.0 and above" />
     <img src="https://img.shields.io/badge/Architecture-ARM64-64748B?style=flat-square" alt="ARM64" />
-    <img src="https://img.shields.io/badge/Package-io.github.hero476.astrbot-111827?style=flat-square" alt="Package io.github.hero476.astrbot" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-18A978?style=flat-square" alt="MIT License" /></a>
     <a href="https://github.com/HERO476"><img src="https://img.shields.io/badge/Author-HERO476-111827?style=flat-square&amp;logo=github" alt="HERO476" /></a>
     <a href="https://github.com/HERO476/astrbot-napcat-android/stargazers"><img src="https://img.shields.io/github/stars/HERO476/astrbot-napcat-android?style=flat-square&amp;logo=github&amp;label=Stars" alt="GitHub Stars" /></a>
@@ -32,31 +31,25 @@
 
 ## 项目简介
 
-**伴星** 是运行在 Android arm64 手机 / 平板上的本地 AI 好友机器人应用。它在手机本地通过 PRoot 运行 AstrBot、NapCat 与 Linux QQ，用真实 QQ 小号登录，通过 OneBot v11 连接 AstrBot，无需 Root，也不依赖电脑；安装单个 APK 即可一键部署并开始聊天。
+**AstrBot for Android（AstrBot 运行管理器）** 是面向 Android 设备的 AstrBot 本地部署及运行管理应用。单个 APK 提供 PRoot Ubuntu、AstrBot 与通用运行依赖，支持环境初始化、服务启停、状态监控、日志查看、备份恢复及独立在线更新，无需 Root。
 
-- **一键部署与接管**：内置运行环境，自动准备 AstrBot 4.29.3、NapCat 4.18.41（arm64 重建包）与 Linux QQ；首页提供「一键准备运行环境」「QQ 扫码接管」，自动写入 OneBot 配置并启动二维码桌面。首次初始化需要一定时间和存储空间，请预留足够可用空间。
-- **扫码登录**：登录二维码在 App 内展示，也可通过内置 noVNC 桌面（本机 `127.0.0.1:6081`）查看；请用**另一台手机或电脑**扫描二维码，并在登录小号的手机 QQ 上确认。
-- **聊天能力**：图片理解、视频抽帧理解、群聊自动参与、22 个预置人格与口语化聊天风格；好友私聊与群聊使用分开的设置页，支持按会话或批量设置人格、模型、冷却与每小时上限。
-- **稳定与保护**：运行看门狗每 60 秒检查 AstrBot 事件循环与 OneBot 连接，异常时自动重启并显示恢复原因；账号保护默认保守档；支持导出脱敏诊断包。
-- **可靠更新**：1.0.31 起支持应用内增量更新（补丁约 5MB）；下载支持多源回退、断点续传与 SHA-256 校验，校验失败不会安装。
+应用采用 Kotlin 与 Jetpack Compose 构建原生管理界面，支持简体中文与英文。从首页接入 QQ 官方机器人和微信官方 ClawBot，通过内置 WebView 配置 AstrBot 的模型、插件与人设；终端和任务页用于运行自行部署的 Ubuntu 程序，另提供局域网访问、SSH、Linux QQ 和 cpolar 等扩展。
 
-当前正式版为 **1.0.36**（versionCode 136），包名 `io.github.hero476.astrbot`。安装包、更新说明与校验值请从 [v1.0.36 Release](https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.36) 获取。
+当前 UI 优化版为 **1.0.36**（versionCode 142，1.0.x 内测线），包名为 `io.github.hero476.astrbot.uiedition`。
 
-> **本机端口**：AstrBot Dashboard `6185`、OneBot 正向 WS `3001`、AstrBot 反向 WS `6199`、noVNC 二维码桌面 `6081`，默认仅监听本机。
+> **内测说明**：1.0.x 为内测版本，UI 优化版使用本地内测证书签名，SHA-256 指纹为 `846f10f5cfac96ca910246cc998b42139aaa229b8f92bdee6b72eeff5929cccf`，并非正式发布签名。请仅从 [Releases](https://github.com/HERO476/astrbot-napcat-android/releases) 获取内测包。
 
-> **版本与升级**：1.0.36 为当前正式版。debug 并存版不能覆盖正式版；正常升级请保留数据覆盖安装，不要先卸载，以免丢失 AstrBot 数据、人格配置与 QQ 登录态。
+### 关于 NapCat 与 SnowLuma
 
-### 关于 QQ 小号、NapCat 与 Linux QQ
+早期版本曾提供 NapCat 内置接入和 SnowLuma 部署、运行入口。近期上游公开源码与下载渠道发生变化：截至 2026-11-18，[NapCat 原仓库](https://github.com/NapNeko/NapCatQQ)的默认分支仅保留 README，[SnowLuma 原仓库](https://github.com/SnowLuma/SnowLuma)已无法公开访问。为明确第三方授权与分发边界，并降低后续维护的不确定性，**从 1.5.0 起，本项目不再内置或提供这两个组件的专用安装、启停及部署教程**，重点维护 AstrBot、QQ 官方机器人、微信官方 ClawBot 和通用运行环境。
 
-伴星面向**真实 QQ 小号**的 AI 好友机器人场景：Linux QQ 负责登录与桌面二维码，NapCat 4.18.41 注入后提供 OneBot v11 接口（正向 WS `3001`），AstrBot 通过 `ws://127.0.0.1:6199/ws` 收发消息。请使用 QQ 小号并遵守平台规则；账号保护默认保守档，可限制主动群聊频率、夜间静默与媒体发送。
-
-- QQ 更新或覆盖安装后，NapCat 注入可能失效，可在「QQ 接管」页重新初始化并注入；AstrBot 数据、AI 配置与人格会保留，但可能需要重新扫码登录 QQ。
-- Linux QQ 在首次接管时自动下载并校验，若遇到 404、下载失败或校验不通过，可重试、切换网络，或在页面选择本地安装包回退。
-- 第三方组件遵循各自许可与分发条款；本项目不提供法律定论，详见 [NOTICE](docs/legal/NOTICE) 与 [第三方声明](docs/legal/THIRD_PARTY_NOTICES.md)。
+升级会停用旧版内置接入，保留 AstrBot 数据、账号资料及用户手动安装的软件；通用终端、任务和独立 Linux QQ 继续可用。Linux QQ 用于原版客户端登录与聊天，与机器人接入独立。旧 Release 描述的是对应历史版本，详见[旧版本升级](docs/使用指南.md#旧版本升级)。
 
 ## 界面预览
 
-以下截图展示应用的主要界面结构（部分截图来自较早版本，具体布局与文案以当前 1.0.36 版本为准）。
+以下手机实机截图展示首页、任务、网页、分类设置、扩展、权限及内置后台。
+
+首页、任务、网页、设置、扩展和 QQ 官方机器人配置展示 1.5.0 的界面布局，其余展示现有通用功能。
 
 <table width="100%" align="center">
   <tr>
@@ -91,8 +84,8 @@
       <p align="center"><strong>AstrBot · 内置后台</strong></p>
     </td>
     <td align="center" width="25%">
-      <img src="./docs/images/qq-official.webp" alt="应用内的 QQ 机器人配置页面" width="240" />
-      <p align="center"><strong>QQ · 机器人配置</strong></p>
+      <img src="./docs/images/qq-official.webp" alt="应用内的 QQ 官方机器人配置页面" width="240" />
+      <p align="center"><strong>QQ · 官方机器人</strong></p>
     </td>
   </tr>
 </table>
@@ -101,48 +94,46 @@
 
 | 功能 | 说明 |
 | --- | --- |
-| 一键部署 | 首页「一键准备运行环境」初始化 PRoot 环境并准备运行时；AstrBot、NapCat、Linux QQ 均在手机本地运行，无需 Root 与电脑 |
-| QQ 扫码接管 | 自动下载并校验 Linux QQ、释放 NapCat、写入 OneBot 配置并启动二维码桌面；登录二维码在 App 内展示，也支持通过 noVNC 打开桌面查看 |
-| AstrBot 管理 | 首页启停、重启与后台入口，显示组件版本、实际监听状态及 App 版本；内置后台预填初始凭据，支持固定缩放与外部浏览器 |
-| AI 模型 | 编辑模型、API Key 与图片能力（支持 / 不支持 / 未声明三态），自动测试连通性；模型配置与密钥脱敏展示 |
-| 图片理解 | 私聊、群聊 @ 机器人和群聊只发图场景的图片都会交给模型；模型明确不支持图片时给出提示，不静默忽略 |
-| 视频理解 | 接收视频后在本机抽帧并交给模型理解；超过 50MB 的视频拒绝并清理，文件解析失败时给出明确提示 |
-| 群聊自动参与 | 结合上下文判断是否接话；判断失败、超时或解析异常时默认沉默，不主动发起话题、问候或续聊 |
-| 人格与聊天风格 | 22 个预置人格，支持自定义、恢复默认与设为默认；口语化聊天风格，记忆按会话隔离 |
-| 私聊 / 群聊设置 | 「好友私聊」「群聊」分开的设置页，支持按会话或批量设置人格、模型、会话开关、回复冷却与每小时上限 |
-| 账号保护 | 默认保守档：群聊主动频率上限、夜间静默、冷场暂停、过滤二维码与媒体发送、异常冷却提示 |
-| 运行看门狗 | 每 60 秒检查 AstrBot 事件循环与 OneBot 连接；异常时自动重启并记录恢复原因，Doze / 冻结后自动重置基线 |
-| 诊断与日志 | 查看 AstrBot / NapCat / QQ 日志；导出脱敏诊断包，包含日志、观察快照、OneBot 状态与设备信息 |
-| 增量更新 | 1.0.31 起支持应用内增量更新（补丁约 5MB）；多源回退、断点续传与 SHA-256 校验，校验失败不会安装 |
-| 备份与恢复 | 本机快照与便携 ZIP 导入导出，可选 QQ 会话；导出自动清除 API Key，导入前校验，失败不覆盖现有数据 |
-| 桌面与端口 | 内置轻量桌面与 noVNC 二维码桌面（本机 `6081`）；首页与设置显示 AstrBot `6185`、OneBot `3001`、反向 WS `6199` 的实际状态 |
-| 常用网页与局域网 | 保存常用网址在内置浏览器访问；AstrBot 后台可按需开放局域网访问，显示可复制地址并保留后台鉴权 |
-| 通用任务与终端 | 自定义 Ubuntu 程序的运行目录与启动命令，支持独立启停、日志与退出码；内置终端支持多会话与常用快捷键 |
-| 扩展与权限 | 按需使用 SSH、cpolar、DeepSeek Harness；提供 Shizuku 离线安装入口、后台子进程统计与息屏白名单引导 |
+| AstrBot 管理 | 首页启停、重启与后台入口，显示组件版本、真实就绪状态及 App 版本 |
+| 内置后台 | 直接打开原 WebUI，预填有效的初始凭据，也可使用外部浏览器 |
+| 固定缩放 | 默认 75%，支持 100% / 75% / 50% / 25%，关闭双指缩放 |
+| 消息平台 | 从首页分别配置 QQ 官方机器人和微信官方 ClawBot，调用 AstrBot 接口保存凭据、扫码授权与启停连接，显示实际适配器状态 |
+| 常用网页 | 保存常用网址，在内置浏览器访问，支持网站图标、编辑删除、缩放及外部应用跳转 |
+| 局域网访问 | AstrBot 后台可按需开放局域网访问，显示可复制地址，保留后台鉴权 |
+| 通用任务 | 自定义 Ubuntu 程序的运行目录与启动命令，支持独立启停、重启、运行时长、退出码及日志查看和清理 |
+| 人设管理 | 从首页直达 AstrBot 人设页面，统一管理后台中的人设与提示词 |
+| 实时日志 | 在服务详情中查看，自动跟随最新输出，可暂停、复制、脱敏导出、直接分享及手动清理；诊断包附带设备、系统与运行状态 |
+| 资源概览 | 显示应用及托管进程内存、手机总内存和占比，单独查看存储使用情况 |
+| 备份与恢复 | 本机快照、可选内容的 ZIP 导出、直接分享及跨手机导入，可选 QQ 会话；支持更新回退和自动快照清理 |
+| SSH 扩展 | 默认安装、按需启动，支持修改密码、端口和局域网访问设置 |
+| 终端 | 从底栏进入本机交互终端，支持多会话、平滑触摸滚动、方向键与粘贴回车；Android 9 及以上支持选字放大镜 |
+| Linux QQ | 预置轻量桌面与通用工具，原版 ARM64 QQ 按需安装；打开时自动准备桌面，支持内嵌操作及可选的局域网访问 |
+| cpolar 扩展 | 按需安装，内嵌官方 WebUI 登录与隧道管理，可选局域网访问，默认提供 SSH 和 AstrBot 隧道 |
+| DeepSeek Harness | 按需准备独立 Node.js 与官方工作台，显示分阶段安装进度，可选局域网访问，自行配置模型 |
+| 权限管理 | 提供官方 Shizuku 离线安装入口，检查后台子进程数量与有效上限，按需设置本应用的息屏省电白名单 |
+| Android 设备访问 | 默认关闭，分别授权终端工具读屏、点击和输入；支持设备状态查询与共享目录文件交换 |
 | 中英文界面 | 支持跟随系统、简体中文与 English，覆盖管理界面、通知与操作提示 |
 | 后台引导 | 提供通知、电池优化、后台无限制、自启动权限及任务锁定入口，可选择在最近任务中隐藏 |
+| 更新管理 | App 检查新版后可选择内置下载校验安装，或交给外部浏览器下载；AstrBot 独立更新及失败回退 |
 
-设置与会话管理采用分类标题与分组卡片，小屏或大字号下可滚动。首页聚合运行环境、QQ 扫码接管、AI 提供商、人格与检查更新；聊天与会话配置在「好友私聊」「群聊」两个入口分开管理。凭据页可重置忘记的后台密码或口令；诊断包与日志导出按脱敏规则处理，不包含明文 API Key。
+设置、扩展和权限采用分类标题与分组卡片，连续排列，小屏或大字号下可滚动。底部导航为“首页、终端、任务、网页、设置”，QQ 和微信机器人从首页进入各自配置页。微信入口使用官方 ClawBot（openclaw-weixin / iLink）授权机器人，不托管微信客户端的账号登录态。QQ 下载显示大小、进度和速度，下载阶段可暂停、继续或停止。Linux QQ 的桌面随环境离线准备，局域网访问默认关闭，与手机共用同一个桌面会话。进入服务详情后，底部导航切换为该服务的概览、连接、凭据和日志，凭据页可重置忘记的后台密码或口令。
 
 ## 项目架构
 
-原生 App 管理界面与前台任务负责启动和监控组件；AstrBot、NapCat 与 Linux QQ 均在本机 PRoot 环境中运行：Linux QQ 登录真实 QQ 小号，NapCat 注入后提供 OneBot v11（正向 `3001`、反向 `6199`），AstrBot 调用用户配置的模型并通过内置 WebUI（`6185`）管理，桌面与二维码由 noVNC（`6081`）呈现。
+原生 App 管理界面、前台任务和进程，AstrBot 在本机 PRoot Ubuntu 中运行。消息平台通过 AstrBot 调用用户配置的模型；终端、远程访问与其他接入方式独立管理。
 
 <p align="center">
-  <a href="./docs/images/architecture.webp"><img src="./docs/images/architecture.webp" alt="项目架构：原生 App 管理本机 PRoot 环境中的 AstrBot、NapCat 与 Linux QQ，通过 OneBot v11 连接模型 API" width="1280" /></a>
+  <a href="./docs/images/architecture.webp"><img src="./docs/images/architecture.webp" alt="项目架构：原生 App 管理本机 AstrBot、终端与任务，连接 QQ 官方机器人、微信官方 ClawBot 和模型 API" width="1280" /></a>
 </p>
-
-> 架构图为早期示意，具体组件与端口连接以本页文字说明为准。
 
 ## 开始使用
 
-1. 从 [v1.0.36 Release](https://github.com/HERO476/astrbot-napcat-android/releases/tag/v1.0.36) 下载完整 APK，核对同页 `SHA256SUMS` 后，在 Android 8.0+ ARM64 手机或平板上安装；首次打开按首页提示完成「一键准备运行环境」，需要一定时间和存储空间，请保持网络可用并预留足够空间。
-2. 点击「QQ 扫码接管」，应用会自动下载并校验 Linux QQ、释放 NapCat、写入 OneBot 配置并启动二维码桌面；失败可重试或选择本地安装包。
-3. 点击「打开二维码」，用**另一台手机或电脑**扫描 App 内展示的 QQ 登录二维码，并在登录小号的手机 QQ 上确认；二维码约 2 分钟过期，过期可点「刷新二维码」。
-4. 在「AI 模型」中配置模型与 API Key，在「人格」中选择或自定义人格；用好友私聊发一条消息、在群里 @ 机器人测试回复，确认私聊与群聊设置生效。
-5. 按首页或「设置 → 后台运行」的引导开启通知、电池优化白名单与自启动，避免后台被系统清理；需要排查问题时导出诊断包。
+1. 从 [Releases](https://github.com/HERO476/astrbot-napcat-android/releases) 下载完整 APK，在 ARM64 Android 手机上安装，打开 App 完成环境初始化。
+2. 在首页启动 AstrBot，等待管理后台就绪。
+3. 从首页选择 QQ 官方机器人或微信官方机器人，本机自动连接 AstrBot，无需重复输入后台密码。未绑定时直接显示二维码，用 QQ 或微信扫码授权，成功后自动保存并接入；已绑定时可重新绑定、启停或删除接入，首页同步显示绑定和运行状态。微信使用官方 ClawBot，模型和插件从首页快捷入口配置。
+4. 按“设置 → 后台运行”的引导调整手机权限，再按需使用人设、备份、SSH 和 cpolar。“设置 → 权限”提供 Shizuku 的官方离线安装包及授权入口，Android 12 及以上可分别查看本应用、全机已跟踪的后台子进程数量及有效上限，并按需调整上限；安装后仍需启动和授权 Shizuku。系统未公开的数量不会显示为 0。
 
-完整包内置运行环境与组件；Linux QQ 在首次接管时下载并校验。模型调用与在线更新需要网络；API Key 仅保存在本机并按脱敏规则处理。更多操作见[使用指南](docs/使用指南.md)。
+完整包内置运行环境，初始化无需另外下载 Ubuntu 或安装项目依赖。官方机器人授权、模型调用和在线更新需要网络；机器人在首页入口配置，模型 API Key 在 AstrBot 后台配置。更多操作见[使用指南](docs/使用指南.md)。
 
 ### 设备与空间
 
@@ -168,9 +159,11 @@ cpolar 在“设置 → 扩展组件”中单独下载安装，客户端不打�
 
 ## 更新
 
-「设置 → 检查更新」管理应用安装包：默认每天自动检查一次（可在设置中关闭），发现新版后可选择应用内下载校验安装。1.0.31 起支持增量更新（补丁约 5MB），下载支持多源回退、断点续传与 SHA-256 校验；校验失败不会安装，需要时回退完整包。安装前请确认 Android 安装未知应用权限，安装由系统确认。
+“设置 → 关于 → 检查更新”管理 App 安装包：发现新版后弹窗显示说明，可选择“下载并安装”或使用外部浏览器下载。内置下载完成后自动校验，再进入系统安装器；缺少安装权限时引导授权，返回后继续。当前已是适用的最新版本时会明确提示。AstrBot 保留独立程序更新。内置流程保留签名校验、断点续传、安装前快照和组件失败回退，APK 安装由系统确认。
 
-组件保留独立检查与更新入口；更新失败可回退。更新记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
+管理器 APK 使用本项目 GitHub 签名通道。AstrBot 默认检查官方 GitHub 稳定版，在设置或 AstrBot 后台选择版本后，由 App 下载并验证同版源码和 WebUI。安装前检查 Python 依赖并备份，启动新版时检查实际迁移、服务与数据库，失败后恢复原程序和数据。定制构建可使用签名目录。配置方式见[更新与分发](docs/更新与分发.md)。
+
+1.5.1 支持分次离线导入同版源码与 Dashboard ZIP，或单选包含两者的完整包。更新前会显示已选与待补文件；可主动选择 Alpha、Beta、RC 预发布通道，更新说明支持 Markdown。详见 [1.5.1 更新记录](docs/CHANGELOG.md#v151)。
 
 ## 交流与反馈
 
@@ -201,7 +194,7 @@ cpolar 在“设置 → 扩展组件”中单独下载安装，客户端不打�
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=HERO476/astrbot-napcat-android&amp;type=date&amp;theme=dark&amp;legend=top-left" />
       <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=HERO476/astrbot-napcat-android&amp;type=date&amp;legend=top-left" />
-      <img src="https://api.star-history.com/chart?repos=HERO476/astrbot-napcat-android&amp;type=date&amp;legend=top-left" alt="伴星 Star History" width="680" />
+      <img src="https://api.star-history.com/chart?repos=HERO476/astrbot-napcat-android&amp;type=date&amp;legend=top-left" alt="AstrBot for Android Star History" width="680" />
     </picture>
   </a>
 </div>

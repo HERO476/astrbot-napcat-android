@@ -266,25 +266,21 @@ internal fun ChatSettingsScreen(
         if (canEdit) refresh()
     }
 
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    val filters: @Composable () -> Unit = {
         ManagerSection(pageTitle) {
             if (!canEdit) {
-                Text(
-                    when {
-                        !astrBotReady -> "AstrBot 未运行，暂时无法读取或修改会话设置。请先启动 AstrBot 并完成 QQ 登录。"
-                        !qqLoggedIn -> "QQ 尚未登录，暂时无法读取好友/群与编辑会话设置。请先完成 QQ 扫码登录。"
-                        else -> "AstrBot 本地接口尚不可用。"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    ManagerActionButton("启动 / QQ 接管", onTakeover, Modifier.weight(1f), ActionTone.PRIMARY)
-                    ManagerActionButton("刷新", { refresh() }, Modifier.weight(1f), ActionTone.NEUTRAL)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ManagerGlyph(if (isGroup) R.drawable.ic_tasks else R.drawable.ic_chat_private)
+                    Text(
+                        when {
+                            !astrBotReady -> "启动 AstrBot 并登录 QQ 后，即可管理会话。"
+                            !qqLoggedIn -> "请先扫码登录 QQ，登录后会自动加载会话。"
+                            else -> "正在等待 AstrBot 本地接口就绪。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
+                ManagerActionButton("前往 QQ 扫码接管", onTakeover, Modifier.fillMaxWidth(), ActionTone.PRIMARY)
             } else {
                 Text(
                     if (isGroup) {
@@ -422,7 +418,8 @@ internal fun ChatSettingsScreen(
                     Modifier.fillMaxWidth(), ActionTone.STOP, enabled = !busy && selected.isNotEmpty())
             }
         }
-
+    }
+    val sessions: @Composable () -> Unit = {
         if (canEdit) {
             ManagerSection(if (isGroup) "群会话列表" else "好友会话列表") {
                 if (catalog == null) {
@@ -475,6 +472,33 @@ internal fun ChatSettingsScreen(
                     }
                 }
             }
+        } else if (LocalStarWindow.current.tablet) {
+            ManagerSection("连接状态") {
+                StatusLine("AstrBot", if (astrBotReady) "已就绪" else "等待启动", astrBotReady)
+                StatusLine("QQ 账号", if (qqLoggedIn) "已登录" else "等待扫码", qqLoggedIn)
+                StatusLine("本地接口", if (client != null && astrBotReady) "可用" else "等待连接",
+                    astrBotReady && client != null)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Text(if (isGroup) "连接后可搜索群聊，设置参与方式、每小时上限和冷却时间。"
+                    else "连接后可按好友设置回复开关、人格、模型与独立记忆。",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+    val gap = Arrangement.spacedBy(14.dp)
+    if (LocalStarWindow.current.twoPanes) {
+        Row(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(Modifier.weight(.45f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                verticalArrangement = gap) { filters() }
+            Column(Modifier.weight(.55f).fillMaxHeight().verticalScroll(rememberScrollState()),
+                verticalArrangement = gap) { sessions() }
+        }
+    } else {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = gap) {
+            filters()
+            sessions()
         }
     }
 

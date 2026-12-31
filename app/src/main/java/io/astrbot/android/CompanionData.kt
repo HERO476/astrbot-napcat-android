@@ -122,40 +122,95 @@ class CompanionSecretStore(context: Context) {
     }
 }
 
+internal class SavedRestartFailure(cause: Throwable) : IllegalStateException(
+    "更改已保存，AstrBot 未确认启动。请检查运行状态或重试启动。", cause
+)
+
+internal val Result<*>.writeCommitted: Boolean
+    get() = isSuccess || exceptionOrNull() is SavedRestartFailure
+
 internal object CompanionRuntimeControl {
-    suspend fun stopAstrBotIfRunning(context: Context): Boolean {
+    // Shared by the model, persona and thinking settings. RuntimeService has its
+    // own command lock, which must remain available while we await its commands.
+    private val edits = Mutex()
+    private val warning = MutableStateFlow<String?>(null)
+    val restartWarning = warning.asStateFlow()
+    fun dismissWarning() { warning.value = null }
+
+    private suspend fun stopAstrBotIfRunning(context: Context): Boolean {
         val status = RuntimeStore.state.value.services[ServiceId.ASTRBOT]
-        val active = status != null && (status.desiredRunning || status.process != ProcessState.STOPPED)
-        if (!active) return false
+        if (status == null || (!status.desiredRunning && status.process == ProcessState.STOPPED)) return false
         val request = RuntimeService.command(context, "stop", ServiceId.ASTRBOT)
-        withTimeoutOrNull(60_000) { RuntimeStore.state.first { it.completedOperation == request } }
-        withTimeoutOrNull(8_000) {
+        val done = withTimeoutOrNull(60_000) {
+            RuntimeStore.state.first { it.completedOperation == request || request !in it.pendingRequests }
+        } ?: error("等待 AstrBot 停止超时，已中止写入")
+        check(done.error == null) { "AstrBot 停止失败，已中止写入" }
+        val stopped = withTimeoutOrNull(8_000) {
             RuntimeStore.state.first {
                 val s = it.services[ServiceId.ASTRBOT]
-                s?.process == ProcessState.STOPPED && s.desiredRunning == false && !it.busy
+                s?.process == ProcessState.STOPPED && !s.desiredRunning && !it.busy
             }
         }
-        val now = RuntimeStore.state.value.services[ServiceId.ASTRBOT]
-        check(now?.process == ProcessState.STOPPED) { "AstrBot 未能停止，已中止写入" }
+        check(stopped != null) { "AstrBot 未能停止，已中止写入" }
         return true
     }
 
-    suspend fun startAstrBot(context: Context) {
+    private suspend fun startAstrBot(context: Context) {
         val request = RuntimeService.command(context, "start", ServiceId.ASTRBOT)
-        withTimeoutOrNull(12_000) {
+        val done = withTimeoutOrNull(60_000) {
+            RuntimeStore.state.first { it.completedOperation == request || request !in it.pendingRequests }
+        } ?: error("等待 AstrBot 启动超时")
+        check(done.error == null) { done.error ?: "AstrBot 启动失败" }
+        val ready = withTimeoutOrNull(8_000) {
             RuntimeStore.state.first {
-                it.completedOperation == request ||
-                    it.services[ServiceId.ASTRBOT]?.let { s -> s.desiredRunning && s.process != ProcessState.STOPPED } == true
+                val service = it.services[ServiceId.ASTRBOT]
+                it.error != null || service?.process == ProcessState.RUNNING ||
+                    service?.process == ProcessState.CRASHED || service?.desiredRunning != true
             }
         }
+        val service = ready?.services?.get(ServiceId.ASTRBOT)
+        check(ready?.error == null && service?.desiredRunning == true && service.process == ProcessState.RUNNING) {
+            "未检测到 AstrBot 正在运行"
+        }
+        warning.value = null
     }
 
-    suspend fun <T> withAstrBotStopped(context: Context, block: suspend () -> T): T {
-        val wasRunning = stopAstrBotIfRunning(context)
-        try {
-            return block()
-        } finally {
-            if (wasRunning) runCatching { startAstrBot(context) }
+    suspend fun retryStart(context: Context): Result<Unit> = edits.withLock {
+        runCatching {
+            if (RuntimeStore.state.value.services[ServiceId.ASTRBOT]?.process != ProcessState.RUNNING) {
+                startAstrBot(context)
+            }
+            warning.value = null
+        }.onFailure { warning.value = "AstrBot 仍未启动，请回首页查看日志后重试。" }
+    }
+
+    suspend fun <T> withAstrBotStopped(context: Context, block: suspend () -> T): T = edits.withLock {
+        // A screen change must not cancel the restart after the stop has been requested.
+        withContext(kotlinx.coroutines.NonCancellable) {
+            val wasRunning = stopAstrBotIfRunning(context)
+            // Keep a private rollback point before changing model, security, or
+            // persona data. The snapshot is created while AstrBot is stopped so
+            // SQLite and JSON files are internally consistent.
+            runCatching { MutationSafety.createConfigSnapshot(context, "编辑机器人配置") }
+                .onFailure {
+                    warning.value = "无法创建自动备份，已取消本次写入。请检查剩余空间后重试。"
+                    if (wasRunning) runCatching { startAstrBot(context) }
+                    throw it
+                }
+            val write = runCatching { block() }
+            if (wasRunning) {
+                val failure = runCatching { startAstrBot(context) }.exceptionOrNull()
+                if (failure != null) {
+                    if (write.isSuccess) {
+                        val saved = SavedRestartFailure(failure)
+                        warning.value = saved.message
+                        throw saved
+                    }
+                    warning.value = "写入失败，AstrBot 也未能恢复运行。可以只重试启动。"
+                    write.exceptionOrNull()?.addSuppressed(failure)
+                }
+            }
+            write.getOrThrow()
         }
     }
 }
@@ -479,7 +534,7 @@ class CompanionProviderRepository(private val context: Context) {
                 markAdded = { id -> markModelAdded(id) },
             )
         }
-        return addModel(sourceId, trimmed, enable).onSuccess { id -> markModelAdded(id) }
+        return addModel(sourceId, trimmed, enable)
     }
 
     /** Writes one connectivity result back into the snapshot and persists it immediately. */
@@ -522,7 +577,7 @@ class CompanionProviderRepository(private val context: Context) {
         runCatching { withContext(Dispatchers.IO) { secrets.put(keyName(sourceId), trimmed) } }
             .getOrElse { return@withLock Result.failure(it) }
         if (configFile.isFile) {
-            mutateConfig("provider-key") { }
+            mutateConfig(sourceId) { }
         } else {
             refreshLocked()
             Result.success(Unit)
@@ -530,59 +585,51 @@ class CompanionProviderRepository(private val context: Context) {
     }
 
     suspend fun removeKey(sourceId: String): Result<Unit> = mutex.withLock {
-        runCatching {
-            withContext(Dispatchers.IO) { secrets.remove(keyName(sourceId)) }
-            if (configFile.isFile) {
-                CompanionRuntimeControl.withAstrBotStopped(context) {
-                    val doc = JSONObject(configFile.readText().removePrefix("\uFEFF"))
-                    val arr = doc.optJSONArray("provider_sources")
-                    for (i in 0 until (arr?.length() ?: 0)) {
-                        val o = arr?.optJSONObject(i) ?: continue
-                        if (o.optString("id") == sourceId) o.put("key", JSONArray())
-                    }
-                    DurableFiles.write(configFile, doc)
+        runCatching { withContext(Dispatchers.IO) { secrets.remove(keyName(sourceId)) } }
+            .getOrElse { return@withLock Result.failure(it) }
+        if (configFile.isFile) {
+            mutateConfig { doc ->
+                val arr = doc.optJSONArray("provider_sources")
+                for (i in 0 until (arr?.length() ?: 0)) {
+                    val o = arr?.optJSONObject(i) ?: continue
+                    if (o.optString("id") == sourceId) o.put("key", JSONArray())
                 }
             }
+        } else {
             refreshLocked()
+            Result.success(Unit)
         }
     }
 
-    private suspend fun mutateConfig(tag: String, mutate: (JSONObject) -> Unit): Result<Unit> {
+    private suspend fun mutateConfig(syncSource: String? = null, mutate: (JSONObject) -> Unit): Result<Unit> {
         if (!configFile.isFile) {
             return Result.failure(IllegalStateException("尚未生成 AstrBot 配置，请先完成一键准备并启动一次 AstrBot"))
         }
-        return runCatching {
-            val oldText = withContext(Dispatchers.IO) { configFile.readText() }
-            val openCodeSession = withContext(Dispatchers.IO) { OpenCodeSessionStore.get(context) }
-            val document = JSONObject(oldText.removePrefix("\uFEFF"))
-            mutate(document)
-            // Always keep the stable OpenCode session header present for new and migrated sources.
-            ensureOpenCodeSessions(document, openCodeSession)
-            // Sync keys from encrypted storage into AstrBot config.
-            val sources = document.optJSONArray("provider_sources")
-            for (i in 0 until (sources?.length() ?: 0)) {
-                val o = sources?.optJSONObject(i) ?: continue
-                val key = secrets.get(keyName(o.optString("id")))
-                if (key != null && key.isNotBlank()) o.put("key", JSONArray().put(key))
-            }
+        val result = runCatching {
             CompanionRuntimeControl.withAstrBotStopped(context) {
                 withContext(Dispatchers.IO) {
+                    // AstrBot may flush its own changes during shutdown. Read only after it stops.
+                    val latest = configFile.readText()
+                    val document = JSONObject(latest.removePrefix("\uFEFF"))
+                    mutate(document)
+                    ensureOpenCodeSessions(document, OpenCodeSessionStore.get(context))
+                    if (syncSource != null) {
+                        val sources = document.optJSONArray("provider_sources")
+                        val source = (0 until (sources?.length() ?: 0)).mapNotNull { sources?.optJSONObject(it) }
+                            .firstOrNull { it.optString("id") == syncSource }
+                            ?: error("来源不存在，请刷新模型列表")
+                        val key = keyFor(syncSource)
+                        if (!key.isNullOrBlank()) source.put("key", JSONArray().put(key))
+                    }
+                    check(configFile.readText() == latest) { "配置已被其他操作修改，请刷新后重试" }
                     DurableFiles.write(configFile, document)
-                    // Read back and validate the write before reporting success.
                     val back = JSONObject(configFile.readText().removePrefix("\uFEFF"))
                     check(back.has("provider_sources") || back.has("provider")) { "配置读回校验失败" }
                 }
             }
-            refreshLocked()
-        }.onFailure { err ->
-            runCatching {
-                if (configFile.isFile) {
-                    // Ensure the old config remains readable; DurableFiles keeps .bak on atomic replacement failures.
-                    JSONObject(configFile.readText().removePrefix("\uFEFF"))
-                }
-            }
-            err
         }
+        if (result.writeCommitted) refreshLocked()
+        return result
     }
 
     suspend fun saveModelEdit(
@@ -602,36 +649,37 @@ class CompanionProviderRepository(private val context: Context) {
         if (!trimmedBase.startsWith("https://")) return@withLock Result.failure(IllegalArgumentException("Base URL 必须使用 HTTPS"))
         if (timeout !in 1..300) return@withLock Result.failure(IllegalArgumentException("超时必须为 1–300 秒"))
         if (!newKey.isNullOrBlank()) {
-            withContext(Dispatchers.IO) { runCatching { secrets.put(keyName(sourceId), newKey.trim()) } }
+            runCatching { withContext(Dispatchers.IO) { secrets.put(keyName(sourceId), newKey.trim()) } }
+                .getOrElse { return@withLock Result.failure(it) }
         }
         val key = keyFor(sourceId)
         if (enabled && key.isNullOrBlank()) {
             return@withLock Result.failure(IllegalArgumentException("请先填写 API Key 再启用该模型"))
         }
-        mutateConfig("save") { doc ->
-            val sources = doc.optJSONArray("provider_sources") ?: JSONArray().also { doc.put("provider_sources", it) }
-            for (i in 0 until sources.length()) {
-                val o = sources.optJSONObject(i) ?: continue
-                if (o.optString("id") == sourceId) {
-                    o.put("api_base", trimmedBase)
-                    o.put("timeout", timeout)
-                    o.put("proxy", proxy.trim())
-                }
+        // Compare against the form's baseline, then patch only edited fields in
+        // the document read after shutdown. The provider can be shared by models.
+        val before = snapshot.value
+        val source = before.sources.firstOrNull { it.id == sourceId }
+        val previous = before.models.firstOrNull { it.id == providerId }
+        val previousVision = previous?.let { modelVisionCapability(it) }
+        val syncKey = !newKey.isNullOrBlank() || (enabled && previous?.enable != true)
+        mutateConfig(if (syncKey) sourceId else null) { doc ->
+            val sources = doc.getJSONArray("provider_sources")
+            val currentSource = (0 until sources.length()).mapNotNull { sources.optJSONObject(it) }
+                .firstOrNull { it.optString("id") == sourceId } ?: error("来源已变更，请刷新后重试")
+            if (source?.apiBase != trimmedBase) currentSource.put("api_base", trimmedBase)
+            if (source?.timeout != timeout) currentSource.put("timeout", timeout)
+            if (source?.proxy != proxy.trim()) currentSource.put("proxy", proxy.trim())
+            val models = doc.getJSONArray("provider")
+            val current = (0 until models.length()).mapNotNull { models.optJSONObject(it) }
+                .firstOrNull { it.optString("id") == providerId } ?: error("未找到模型 $providerId")
+            check(current.optString("provider_source_id") == sourceId) { "模型来源已变更，请刷新后重试" }
+            if (previous?.model != trimmedModel) current.put("model", trimmedModel)
+            if (previous?.enable != enabled) current.put("enable", enabled)
+            if (supportsImage != null && (previousVision == null || previousVision == ModelVisionCapability.UNDECLARED ||
+                    supportsImage != (previousVision == ModelVisionCapability.SUPPORTED))) {
+                current.put("modalities", updatedModalities(current.optJSONArray("modalities"), supportsImage))
             }
-            val models = doc.optJSONArray("provider") ?: JSONArray().also { doc.put("provider", it) }
-            var found = false
-            for (i in 0 until models.length()) {
-                val o = models.optJSONObject(i) ?: continue
-                if (o.optString("id") == providerId) {
-                    o.put("model", trimmedModel)
-                    o.put("enable", enabled)
-                    if (supportsImage != null) {
-                        o.put("modalities", updatedModalities(o.optJSONArray("modalities"), supportsImage))
-                    }
-                    found = true
-                }
-            }
-            check(found) { "未找到模型 $providerId" }
         }
     }
 
@@ -639,7 +687,7 @@ class CompanionProviderRepository(private val context: Context) {
         val trimmed = model.trim()
         if (trimmed.isEmpty()) return@withLock Result.failure(IllegalArgumentException("模型 ID 不能为空"))
         var createdId = ""
-        val result = mutateConfig("add") { doc ->
+        val result = mutateConfig(if (enable) sourceId else null) { doc ->
             val sources = doc.optJSONArray("provider_sources") ?: JSONArray().also { doc.put("provider_sources", it) }
             val source = (0 until sources.length()).mapNotNull { sources.optJSONObject(it) }.firstOrNull { it.optString("id") == sourceId }
                 ?: error("来源不存在: $sourceId")
@@ -661,6 +709,7 @@ class CompanionProviderRepository(private val context: Context) {
                     .put("modalities", updatedModalities(null, supportsImage)),
             )
         }
+        if (result.writeCommitted) markModelAdded(createdId)
         result.map { createdId }
     }
 
@@ -669,7 +718,7 @@ class CompanionProviderRepository(private val context: Context) {
         val trimmedBase = apiBase.trim()
         if (!trimmedId.matches(Regex("[A-Za-z0-9._-]{2,48}"))) return@withLock Result.failure(IllegalArgumentException("来源 ID 仅支持 2–48 位字母数字._-"))
         if (!trimmedBase.startsWith("https://")) return@withLock Result.failure(IllegalArgumentException("Base URL 必须使用 HTTPS"))
-        mutateConfig("add-source") { doc ->
+        mutateConfig { doc ->
             val sources = doc.optJSONArray("provider_sources") ?: JSONArray().also { doc.put("provider_sources", it) }
             if ((0 until sources.length()).any { sources.optJSONObject(it)?.optString("id") == trimmedId }) error("来源 ID 已存在")
             sources.put(
@@ -689,8 +738,8 @@ class CompanionProviderRepository(private val context: Context) {
 
     suspend fun deleteModel(providerId: String): Result<Unit> = mutex.withLock {
         // Preset ids stay in the PresetRepository ledger; removing them here prevents resurrection.
-        mutateConfig("delete") { doc ->
-            val models = doc.optJSONArray("provider") ?: return@mutateConfig
+        mutateConfig { doc ->
+            val models = doc.optJSONArray("provider") ?: error("模型列表不存在，请刷新后重试")
             val remaining = JSONArray()
             var removed = false
             for (i in 0 until models.length()) {
@@ -699,9 +748,7 @@ class CompanionProviderRepository(private val context: Context) {
             }
             check(removed) { "未找到模型 $providerId" }
             doc.put("provider", remaining)
-        }.onSuccess {
-            clearTestResults(setOf(providerId))
-        }
+        }.also { if (it.writeCommitted) clearTestResults(setOf(providerId)) }
     }
 
     private suspend fun runConnectionTest(providerId: String): ProviderTestResult = withContext(Dispatchers.IO) {

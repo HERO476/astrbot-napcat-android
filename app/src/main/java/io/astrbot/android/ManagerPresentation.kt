@@ -48,19 +48,23 @@ internal enum class ManagerPage(private val labelResource: Int, val icon: Int) {
 
 @Composable internal fun ManagerTheme(content: @Composable () -> Unit) {
     val colors = if (isSystemInDarkTheme()) darkColorScheme(
-        primary = Color(0xFF91B2FF), onPrimary = Color(0xFF0B2860),
-        primaryContainer = Color(0xFF24365B), onPrimaryContainer = Color(0xFFDCE6FF),
-        background = Color(0xFF111319), surface = Color(0xFF111319),
-        onSurface = Color(0xFFE9EBF1), onSurfaceVariant = Color(0xFFA0A7B7),
-        surfaceContainer = Color(0xFF252A34), surfaceContainerLow = Color(0xFF1B1F28),
-        outlineVariant = Color(0xFF303642),
+        primary = Color(0xFFB9C4FF), onPrimary = Color(0xFF14235B),
+        primaryContainer = Color(0xFF293760), onPrimaryContainer = Color(0xFFDCE4FF),
+        secondaryContainer = Color(0xFF2B385E), onSecondaryContainer = Color(0xFFDCE4FF),
+        tertiary = Color(0xFF73DFBD), onBackground = Color(0xFFEEF1FF),
+        background = Color(0xFF0E1321), surface = Color(0xFF141B2C),
+        onSurface = Color(0xFFEEF1FF), onSurfaceVariant = Color(0xFFAFBAD2),
+        surfaceContainer = Color(0xFF252F45), surfaceContainerLow = Color(0xFF182134),
+        outlineVariant = Color(0xFF2A354C),
     ) else lightColorScheme(
-        primary = Color(0xFF386BF6), onPrimary = Color.White,
-        primaryContainer = Color(0xFFEBF1FF), onPrimaryContainer = Color(0xFF305BC9),
-        background = Color(0xFFF5F6FA), surface = Color(0xFFF5F6FA),
-        onSurface = Color(0xFF202536), onSurfaceVariant = Color(0xFF7B8294),
-        surfaceContainer = Color(0xFFF1F3F8), surfaceContainerLow = Color.White,
-        outlineVariant = Color(0xFFEDF0F5),
+        primary = Color(0xFF4055CA), onPrimary = Color.White,
+        primaryContainer = Color(0xFFE9EDFF), onPrimaryContainer = Color(0xFF3046B3),
+        secondaryContainer = Color(0xFFE9EDFF), onSecondaryContainer = Color(0xFF3046B3),
+        tertiary = Color(0xFF08765E), onBackground = Color(0xFF172341),
+        background = Color(0xFFF3F5FB), surface = Color.White,
+        onSurface = Color(0xFF172341), onSurfaceVariant = Color(0xFF556382),
+        surfaceContainer = Color(0xFFEFF2FA), surfaceContainerLow = Color.White,
+        outlineVariant = Color(0xFFE2E7F2),
     )
     val typography = Typography(
         headlineSmall = TextStyle(fontSize = 23.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold),
@@ -69,10 +73,10 @@ internal enum class ManagerPage(private val labelResource: Int, val icon: Int) {
         titleSmall = TextStyle(fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Medium),
         bodyLarge = TextStyle(fontSize = 15.sp, lineHeight = 23.sp),
         bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
-        bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 19.sp),
-        labelLarge = TextStyle(fontSize = 13.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium),
-        labelMedium = TextStyle(fontSize = 12.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium),
-        labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 16.sp),
+        bodySmall = TextStyle(fontSize = 13.sp, lineHeight = 20.sp),
+        labelLarge = TextStyle(fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
+        labelMedium = TextStyle(fontSize = 13.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium),
+        labelSmall = TextStyle(fontSize = 12.sp, lineHeight = 17.sp),
     )
     MaterialTheme(colorScheme = colors, typography = typography,
         shapes = Shapes(small = RoundedCornerShape(8.dp), medium = RoundedCornerShape(12.dp), large = RoundedCornerShape(16.dp)),
@@ -144,26 +148,30 @@ internal enum class ManagerPage(private val labelResource: Int, val icon: Int) {
     }
 }
 
-@Composable internal fun ManagerNotice(title: String, text: String, error: Boolean = false, onClick: () -> Unit) {
+@Composable internal fun ManagerNotice(title: String, text: String, error: Boolean = false, onClick: (() -> Unit)? = null) {
     val color = if (error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-    Surface(Modifier.fillMaxWidth().clickable(onClick = onClick), shape = MaterialTheme.shapes.medium, color = color.copy(alpha = 0.07f)) {
+    Surface(Modifier.fillMaxWidth().then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick)), shape = MaterialTheme.shapes.medium, color = color.copy(alpha = 0.07f)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(painterResource(R.drawable.ic_info), null, Modifier.size(17.dp), tint = color)
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.labelMedium, color = color)
-                Text(text, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = color)
+                Text(text, style = MaterialTheme.typography.bodySmall, color = color)
             }
-            Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(14.dp), tint = color)
+            if (onClick != null) Icon(painterResource(R.drawable.ic_chevron), null, Modifier.size(14.dp), tint = color)
         }
     }
 }
 
 @Composable internal fun ManagerSection(title: String, padded: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, Modifier.padding(start = 4.dp, top = 4.dp), style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-            Column(if (padded) Modifier.padding(16.dp) else Modifier,
+    Surface(
+        Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column {
+            Text(title, Modifier.padding(start = 16.dp, end = 16.dp, top = 15.dp, bottom = 5.dp)
+                .semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            Column(if (padded) Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 16.dp) else Modifier,
                 verticalArrangement = Arrangement.spacedBy(if (padded) 10.dp else 0.dp), content = content)
         }
     }
