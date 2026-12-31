@@ -35,7 +35,7 @@
 
 应用采用 Kotlin 与 Jetpack Compose 构建原生管理界面，支持简体中文与英文。从首页接入 QQ 官方机器人和微信官方 ClawBot，通过内置 WebView 配置 AstrBot 的模型、插件与人设；终端和任务页用于运行自行部署的 Ubuntu 程序，另提供局域网访问、SSH、Linux QQ 和 cpolar 等扩展。
 
-当前 UI 优化版为 **1.0.36**（versionCode 142，1.0.x 内测线），包名为 `io.github.hero476.astrbot.uiedition`。
+当前 UI 优化版为 **1.0.36**（versionCode 143，1.0.x 内测线），包名为 `io.github.hero476.astrbot.uiedition`。
 
 > **内测说明**：1.0.x 为内测版本，UI 优化版使用本地内测证书签名，SHA-256 指纹为 `846f10f5cfac96ca910246cc998b42139aaa229b8f92bdee6b72eeff5929cccf`，并非正式发布签名。请仅从 [Releases](https://github.com/HERO476/astrbot-napcat-android/releases) 获取内测包。
 

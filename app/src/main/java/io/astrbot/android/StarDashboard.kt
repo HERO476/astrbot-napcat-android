@@ -298,6 +298,57 @@ private fun SystemStatusCard(
 }
 
 @Composable
+private fun QuickStartCard(
+    manager: ManagerState,
+    napcat: NapCatState,
+    provider: ProviderSnapshot,
+    persona: CompanionPersonaSnapshot,
+    onNavigate: (CompanionScreen) -> Unit,
+) {
+    val modelReady = aiHomeConnectivitySummary(provider).enabledCount > 0
+    val qqReady = !napcat.onlineUin.isNullOrBlank()
+    val steps = listOf(
+        Triple("准备运行环境", manager.environmentInstalled && manager.componentsReady, CompanionScreen.SETTINGS),
+        Triple("配置 AI 模型", modelReady, CompanionScreen.AI),
+        Triple("选择默认人格", persona.dbReady && !persona.defaultId.isNullOrBlank(), CompanionScreen.PERSONA),
+        Triple("登录 QQ", qqReady, CompanionScreen.QQ),
+    )
+    val done = steps.count { it.second }
+    ManagerSection("快速开始") {
+        Text("已完成 $done/${steps.size} 项，点击未完成项目即可继续设置。",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        steps.forEachIndexed { index, (label, complete, destination) ->
+            Surface(
+                onClick = { if (!complete) onNavigate(destination) },
+                enabled = !complete,
+                color = if (complete) MaterialTheme.colorScheme.tertiary.copy(alpha = .08f)
+                else MaterialTheme.colorScheme.surfaceContainer,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().semantics {
+                    contentDescription = "$label，${if (complete) "已完成" else "待设置"}"
+                },
+            ) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(Modifier.size(24.dp).background(
+                        if (complete) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline,
+                        CircleShape), contentAlignment = Alignment.Center) {
+                        Text(if (complete) "✓" else "${index + 1}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (complete) MaterialTheme.colorScheme.onTertiary else MaterialTheme.colorScheme.surface)
+                    }
+                    Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Text(if (complete) "已完成" else "去设置",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (complete) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun HomeScreen(
     layout: CompanionWidthClass, manager: ManagerState, napcat: NapCatState, desktop: DesktopState,
     provider: ProviderSnapshot, persona: CompanionPersonaSnapshot, onNavigate: (CompanionScreen) -> Unit,
@@ -321,6 +372,7 @@ internal fun HomeScreen(
     }
     val shortcuts: @Composable () -> Unit = {
         val summary = aiHomeConnectivitySummary(provider)
+        QuickStartCard(manager, napcat, provider, persona, onNavigate)
         val ai: @Composable () -> Unit = {
             DashboardLink(R.drawable.ic_ai, "AI 模型", if (summary.enabledCount == 0) "未启用" else "已启用 ${summary.enabledCount} 个", when {
                 summary.failedCount > 0 -> "${summary.failedCount} 个连接失败"
