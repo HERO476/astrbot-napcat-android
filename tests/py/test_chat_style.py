@@ -76,6 +76,8 @@ class ChatStyleBehaviorTest(unittest.TestCase):
         self.assertIn("保持原有人格的性格、称呼和边界", private_prompt)
         self.assertIn("像熟人日常聊天", private_prompt)
         self.assertIn("不要每次都总结", private_prompt)
+        self.assertIn("优先级是先完成对方当前任务和格式要求", private_prompt)
+        self.assertIn("承接当前对话里已经确认的信息", private_prompt)
         self.assertIn("不写“首先、其次、最后、总之、综上所述”", private_prompt)
         self.assertIn("希望这些对你有帮助", private_prompt)
         self.assertIn("作为一个 AI", private_prompt)
@@ -127,6 +129,67 @@ class ChatStyleBehaviorTest(unittest.TestCase):
         asyncio.run(self.plugin.inject_chat_style(normal_event, normal_req))
         self.assertFalse(normal_event.extras["chat_style_preserve_lists"])
         self.assertNotIn("当前用户明确要步骤/清单", normal_req.system_prompt)
+
+    def test_dialogue_mode_hints_keep_persona_useful(self):
+        cases = (
+            ("在吗", "greeting", "直接自然地接住即可"),
+            ("今天好累，什么都不想做", "emotion", "先回应对方的感受"),
+            ("帮我检查一下这个设置为什么失败？", "task", "先交付能直接使用的答案"),
+            ("我现在呼吸困难，救命", "urgent", "收起玩笑和角色化表达"),
+            ("谢谢你，晚安", "thanks_goodbye", "尊重对方结束对话"),
+            ("楼下刚下雨了", "casual", "当前是普通闲聊"),
+        )
+        for text, expected, hint in cases:
+            with self.subTest(text=text):
+                self.assertEqual(expected, self.mod.classify_dialogue_mode(text))
+                event = FakeEvent(text=text)
+                req = FakeRequest("基础人格提示词")
+                asyncio.run(self.plugin.inject_chat_style(event, req))
+                self.assertEqual(expected, event.extras["chat_style_dialogue_mode"])
+                self.assertIn(hint, req.system_prompt)
+
+        # The mode is event-local and is still recorded when another hook already added the marker.
+        event = FakeEvent(text="怎么设置？")
+        req = FakeRequest("已有提示词\n" + self.mod.CHAT_STYLE_MARKER)
+        asyncio.run(self.plugin.inject_chat_style(event, req))
+        self.assertEqual("task", event.extras["chat_style_dialogue_mode"])
+        self.assertEqual(1, req.system_prompt.count(self.mod.CHAT_STYLE_MARKER))
+
+    def test_code_and_table_requests_keep_original_formatting(self):
+        for text in (
+            "请给我一段 Python 代码，保留格式",
+            "把结果整理成 JSON，不要改格式",
+            "用 Markdown 表格比较这两个方案",
+        ):
+            with self.subTest(text=text):
+                event = FakeEvent(text=text)
+                req = FakeRequest("基础提示词")
+                asyncio.run(self.plugin.inject_chat_style(event, req))
+                self.assertTrue(event.extras["chat_style_preserve_formatting"])
+                self.assertIn("保持语法、字段名和原有换行", req.system_prompt)
+
+        event = FakeEvent(text="请给我 Markdown 表格和代码，保留格式")
+        req = FakeRequest("基础提示词")
+        asyncio.run(self.plugin.inject_chat_style(event, req))
+        original = (
+            "# 结果\n"
+            "| 名称 | 值 |\n"
+            "| --- | --- |\n"
+            "| a | `1` |\n"
+            "```python\n"
+            "print('hi')\n"
+            "```\n"
+            "希望这些对你有帮助！"
+        )
+        plain = Plain(original)
+        event.result = FakeResult([plain], llm=True)
+        asyncio.run(self.plugin.polish_reply(event))
+        self.assertIn("# 结果", plain.text)
+        self.assertIn("| 名称 | 值 |", plain.text)
+        self.assertIn("| a | `1` |", plain.text)
+        self.assertIn("```python", plain.text)
+        self.assertIn("print('hi')", plain.text)
+        self.assertNotIn("希望这些对你有帮助", plain.text)
 
     def test_postprocess_removes_markdown_and_lists_keeps_facts(self):
         text = (

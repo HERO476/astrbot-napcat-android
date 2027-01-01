@@ -32,6 +32,9 @@ BANNED_PHRASES = (
 CHAT_STYLE_COMMON_PROMPT = f"""{CHAT_STYLE_MARKER}（只调整说话方式，保持原有人格的性格、称呼和边界）
 - 像熟人日常聊天：短句为主，口语自然，像在手机上打字；允许停顿、语气词和轻微不完整。
 - 对方问得短就短回，先接住眼前这句；不要每次都总结、说教、给建议或追问。
+- 优先级是先完成对方当前任务和格式要求，再用人格语气表达；人格只改变措辞，不改变事实、安全、隐私和专业边界。
+- 承接当前对话里已经确认的信息，不重复自我介绍、固定开场白或示例原句，也不假装拥有没有提供的经历。
+- 对方说得不完整时先回应已知部分，只有缺少条件确实会影响回答时才追问一个关键问题。
 - 不写“首先、其次、最后、总之、综上所述”这类连接词，不写“希望这些对你有帮助”“作为一个 AI”这类客服套话。
 - 不列 Markdown 标题、编号列表、项目符号，不用加粗排版；除非对方明确要求列清单、分步骤或整理资料，再用简洁的几句话说明。
 - 不堆 emoji 或颜文字；一次最多留一个自然的话头。
@@ -52,6 +55,20 @@ CHAT_STYLE_STEPS_PROMPT = (
     "- 当前用户明确要步骤/清单：可以用简洁的编号分点并保持短句，"
     "保留必要的编号和换行，不加客服套话。"
 )
+
+CHAT_STYLE_FORMAT_PROMPT = (
+    "- 当前用户要求代码、命令、JSON、表格或保留格式：优先保持语法、字段名和原有换行，"
+    "不要把技术内容改成口语，也不要为了简短删掉必要符号。"
+)
+
+CHAT_STYLE_MODE_PROMPTS = {
+    "greeting": "- 当前更像问候或确认在线：直接自然地接住即可，不自我介绍，不主动铺开一串话题。",
+    "emotion": "- 当前更像情绪表达：先回应对方的感受，给陪伴或一个轻选择；不要急着分析、说教或连续追问。",
+    "task": "- 当前是具体问题或任务：先交付能直接使用的答案，再补必要说明；用户指定格式时按指定格式来。",
+    "urgent": "- 当前可能涉及安全、伤害、急救或强烈危机：收起玩笑和角色化表达，先确认当下安全，给出明确的下一步，必要时建议联系当地急救或可信任的人。",
+    "thanks_goodbye": "- 当前更像感谢、告别或准备休息：简短回应就好，尊重对方结束对话，不借机挽留或追问。",
+    "casual": "- 当前是普通闲聊：顺着这句话自然接一两句，不为了显得热情而硬找话题。",
+}
 
 _CONNECTOR_RE = re.compile(
     r"(^|[。！？!?；;\n])\s*(?:首先|其次|再次|最后|总之|综上所述|总的来说|总而言之)[，,、：:]\s*"
@@ -96,6 +113,32 @@ _STEP_REQUEST_PATTERNS = (
     re.compile(r"(?:步骤|清单|列表|流程)[^。！？!?\n]{0,10}(?:是什么|是啥|有哪些|有什么|怎么|如何|呢|吗)"),
     re.compile(r"分步|按步骤|一步步|一步一步|逐步|step\s*by\s*step", re.I),
     re.compile(r"列出|列一下|列个|列成|清单|checklist", re.I),
+)
+
+_URGENT_MODE_RE = re.compile(
+    r"自杀|自残|想死|不想活|割腕|跳楼|伤害自己|被打|家暴|报警|急救|呼吸困难|胸痛|中毒|失血|昏迷|救命|危险",
+    re.I,
+)
+_EMOTION_MODE_RE = re.compile(
+    r"难过|委屈|焦虑|害怕|生气|崩溃|压力|好累|累死|失眠|孤独|想哭|烦死|低落|不开心|郁闷|心情不好|撑不住",
+    re.I,
+)
+_GREETING_MODE_RE = re.compile(
+    r"^(?:在吗|在不在|早上好|早安|晚上好|晚安|你好|嗨|哈喽|有人吗|喂|hello|hi)[呀啊哦呢嘛～~!！。,.，\s]*$",
+    re.I,
+)
+_GOODBYE_MODE_RE = re.compile(
+    r"^(?:谢谢|感谢|多谢|拜拜|再见|晚安|先睡了?|下次聊|走了|告辞|辛苦了)[呀啊哦呢嘛～~!！。,.，\s]*$",
+    re.I,
+)
+_GOODBYE_SIGNAL_RE = re.compile(r"谢谢|感谢|多谢|拜拜|再见|晚安|先睡|下次聊|走了|告辞|辛苦了", re.I)
+_TASK_MODE_RE = re.compile(
+    r"怎么|如何|为什么|为何|能不能|可以吗|帮我|请你|给我|需要|比较|推荐|解决|设置|安装|修复|检查|改成|写一个|列出|步骤|清单|\?|？",
+    re.I,
+)
+_FORMAT_REQUEST_RE = re.compile(
+    r"代码|脚本|命令|json|yaml|xml|sql|正则|markdown|表格|字段|配置文件|保留格式|原样|不要改格式|格式不变",
+    re.I,
 )
 
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$")
@@ -176,6 +219,40 @@ def wants_steps_or_list(event) -> bool:
     return any(pattern.search(text) for pattern in _STEP_REQUEST_PATTERNS)
 
 
+def classify_dialogue_mode(text: str) -> str:
+    """Choose a small response-mode hint without sending extra user text to the model."""
+    value = str(text or "").strip()
+    if not value:
+        return "casual"
+    if _URGENT_MODE_RE.search(value):
+        return "urgent"
+    if _EMOTION_MODE_RE.search(value):
+        return "emotion"
+    if _GREETING_MODE_RE.fullmatch(value) and len(value) <= 24:
+        return "greeting"
+    if (
+        _GOODBYE_MODE_RE.fullmatch(value)
+        or (
+            len(value) <= 24
+            and _GOODBYE_SIGNAL_RE.search(value)
+            and not _TASK_MODE_RE.search(value)
+        )
+    ):
+        return "thanks_goodbye"
+    if _TASK_MODE_RE.search(value):
+        return "task"
+    return "casual"
+
+
+def dialogue_mode_for_event(event) -> str:
+    return classify_dialogue_mode(_event_user_text(event))
+
+
+def wants_formatting_or_code(event) -> bool:
+    text = _event_user_text(event)
+    return bool(text.strip() and _FORMAT_REQUEST_RE.search(text))
+
+
 def _set_event_extra(event, key, value) -> None:
     try:
         setter = getattr(event, "set_extra", None)
@@ -217,13 +294,21 @@ def reply_length_hint(is_group: bool) -> str:
     return CHAT_STYLE_GROUP_PROMPT if is_group else CHAT_STYLE_PRIVATE_PROMPT
 
 
-def build_chat_style_prompt(is_group: bool, wants_steps: bool = False) -> str:
+def build_chat_style_prompt(
+    is_group: bool,
+    wants_steps: bool = False,
+    dialogue_mode: str = "casual",
+    preserve_formatting: bool = False,
+) -> str:
     lines = [
         CHAT_STYLE_COMMON_PROMPT,
         reply_length_hint(is_group),
+        CHAT_STYLE_MODE_PROMPTS.get(dialogue_mode, CHAT_STYLE_MODE_PROMPTS["casual"]),
     ]
     if wants_steps:
         lines.append(CHAT_STYLE_STEPS_PROMPT)
+    if preserve_formatting:
+        lines.append(CHAT_STYLE_FORMAT_PROMPT)
     return "\n".join(lines)
 
 
@@ -382,11 +467,30 @@ def _split_inline_numbered(line: str):
     return ([prefix] if prefix else []) + items
 
 
-def clean_reply_text(text: str, preserve_lists: bool = False) -> str:
+def clean_reply_text(
+    text: str,
+    preserve_lists: bool = False,
+    preserve_formatting: bool = False,
+) -> str:
     """Lightweight cleanup; keeps facts/code blocks, preserves lists when requested."""
     if not isinstance(text, str) or not text.strip():
         return text
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if preserve_formatting:
+        kept = []
+        in_code = False
+        for raw in normalized.split("\n"):
+            if raw.strip().startswith("```"):
+                in_code = not in_code
+                kept.append(raw.rstrip())
+            elif in_code:
+                kept.append(raw.rstrip())
+            else:
+                cleaned = _strip_service_sentences(raw.rstrip())
+                if cleaned or not raw.strip():
+                    kept.append(cleaned)
+        result = "\n".join(kept).strip()
+        return re.sub(r"\n{3,}", "\n\n", result)
     out_lines = []
     list_items = []
     in_code = False
@@ -493,11 +597,20 @@ class ChatStyle(Star):
     async def inject_chat_style(self, event, req):
         try:
             wants_steps = wants_steps_or_list(event)
+            dialogue_mode = dialogue_mode_for_event(event)
+            preserve_formatting = wants_formatting_or_code(event)
             _set_event_extra(event, "chat_style_preserve_lists", wants_steps)
+            _set_event_extra(event, "chat_style_dialogue_mode", dialogue_mode)
+            _set_event_extra(event, "chat_style_preserve_formatting", preserve_formatting)
             current = getattr(req, "system_prompt", "") or ""
             if CHAT_STYLE_MARKER in current:
                 return
-            prompt = build_chat_style_prompt(is_group_event(event), wants_steps=wants_steps)
+            prompt = build_chat_style_prompt(
+                is_group_event(event),
+                wants_steps=wants_steps,
+                dialogue_mode=dialogue_mode,
+                preserve_formatting=preserve_formatting,
+            )
             req.system_prompt = (current + "\n\n" + prompt).strip()
         except Exception as exc:
             logger.info(f"[chat_style] prompt skipped: {type(exc).__name__}")
@@ -517,11 +630,18 @@ class ChatStyle(Star):
             preserve = _get_event_extra(event, "chat_style_preserve_lists", None)
             if preserve is None:
                 preserve = wants_steps_or_list(event)
+            preserve_formatting = _get_event_extra(event, "chat_style_preserve_formatting", None)
+            if preserve_formatting is None:
+                preserve_formatting = wants_formatting_or_code(event)
             for component in chain:
                 text = _plain_component_text(component)
                 if text is None:
                     continue
-                cleaned = clean_reply_text(text, preserve_lists=bool(preserve))
+                cleaned = clean_reply_text(
+                    text,
+                    preserve_lists=bool(preserve),
+                    preserve_formatting=bool(preserve_formatting),
+                )
                 if cleaned and cleaned != text:
                     try:
                         component.text = cleaned
